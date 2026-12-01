@@ -23,3 +23,4 @@ nav.toc.hidden { display: none; }
 h2[id], h3[id], section.rei[id], .pg[id], [id] { scroll-margin-top: 56px; }
 .ktok { font-family: -apple-system, "Hiragino Sans", sans-serif; font-size: 15px; }
 .ktok input { width: 100%; font-size: 16px; padding: 8px; margin: 8px 0; border: 1px solid var(--kline); border-radius: 8px; }
+#kmain p.jump { text-align: right; font-size: .85em; margin: 0 0 .6em; }

@@ -192,21 +192,82 @@ function render(text, file) {
     img.dataset.src = src;
     if (io) io.observe(img); else loadImg(img, file);
   });
-  // 見出しと紙面の印にコピーボタンを付ける（コントレの問題・解答見出しは問題文と回答をコピー）
-  const isContre = file.startsWith("contre/");
+  // 見出しと紙面の印にコピーボタンを付ける（問題集の問題・解答見出しは問題文と回答をコピー）
+  const isMondai = file.startsWith("contre/") || file.startsWith("kobetsu/");
   box.querySelectorAll("h2[id], h3[id], section.rei[id] > h4, .pg[id]").forEach((el) => {
     const id = el.id || el.parentElement.id;
-    const b = document.createElement("button");
-    b.className = "klink"; b.type = "button";
-    if (isContre && /^(mon|kai)[\d-]+$/.test(id)) {
-      b.textContent = "📋"; b.title = "問題文と回答をコピー";
-      b.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); copy(contreText(box, id.slice(3)), "問題文と回答"); };
+    if (isMondai && /^(mon|kai)[\d-]+$/.test(id)) {
+      el.appendChild(button("📋", "問題文と回答をコピー", () => copy(contreText(box, id.slice(3)), "問題文と回答")));
     } else {
-      b.textContent = "🔗"; b.title = "リンクをコピー";
-      b.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); copy(linkTo(file, id), "リンク"); };
+      el.appendChild(button("🔗", "リンクをコピー", () => copy(linkTo(file, id), "リンク")));
     }
-    el.appendChild(b);
   });
+  if (isMondai) {
+    box.querySelectorAll("h2[id]").forEach((h) => {
+      const m = /^(mon|kai)([\d-]+)$/.exec(h.id);
+      if (!m) return;
+      const other = (m[1] === "mon" ? "kai" : "mon") + m[2];
+      const next = h.nextElementSibling;
+      if ((next && next.classList.contains("jump")) || !box.querySelector(`[id="${other}"]`)) return;
+      h.after(jumpLink(other, m[1] === "mon" ? "→ 解答へ" : "← 問題へ"));
+    });
+  }
+  // テキストの例題：問題と解答の行き来と、問題文と回答のコピー（教材の HTML は変えず、ここで足す）
+  if (file.startsWith("text/")) {
+    box.querySelectorAll("section.rei[id]").forEach((sec) => {
+      const mon = sec.querySelector(":scope > .mon");
+      const kaito = sec.querySelector(":scope > p.kaito");
+      const title = sec.querySelector(":scope > h4");
+      if (!mon || !kaito || !title) return;
+      kaito.id = `${sec.id}-kai`;
+      title.appendChild(button("📋", "問題文と回答をコピー", () => copy(reiText(sec), "問題文と回答")));
+      mon.before(jumpLink(kaito.id, "→ 解答へ"));
+      kaito.after(jumpLink(sec.id, "← 問題へ"));
+    });
+  }
+}
+
+function button(label, title, onclick) {
+  const b = document.createElement("button");
+  b.className = "klink"; b.type = "button"; b.textContent = label; b.title = title;
+  b.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); onclick(); };
+  return b;
+}
+
+function jumpLink(anchor, label) {
+  const p = document.createElement("p"); p.className = "jump gen";
+  const a = document.createElement("a"); a.href = `#${anchor}`; a.textContent = label;
+  p.appendChild(a);
+  return p;
+}
+
+// 例題（section.rei）を文字にする。問題と解答の間に区切りの線を入れる
+function reiText(sec) {
+  const parts = [];
+  let prevBox = false;
+  const push = (txt, isBox, isHead) => {
+    if (!txt) return;
+    parts.push((parts.length === 0 ? "" : (isBox || isHead || prevBox ? "\n\n" : "\n")) + txt);
+    prevBox = isBox;
+  };
+  const walk = (el) => {
+    if (el.classList.contains("gen") || el.classList.contains("klink") || el.tagName === "STYLE") return;
+    if (el.classList.contains("kaito")) { push("---", false, true); push(inlineText(el).trim(), false, false); return; }
+    if (el.tagName === "TABLE") { push(tableText(el), true, false); return; }
+    if (el.tagName === "FIGURE" && !el.classList.contains("zh")) {
+      const cap = el.querySelector("figcaption");
+      push(cap ? inlineText(cap).trim() : "", true, false);
+      return;
+    }
+    // 中に表や段落のある入れ物（問題の枠、HTML で組んだ図）は、中を順に読む
+    if (/^(DIV|FIGURE|SECTION)$/.test(el.tagName) && el.querySelector("table, p, div")) {
+      Array.from(el.children).forEach(walk);
+      return;
+    }
+    push(inlineText(el).trim(), false, /^H[1-4]$/.test(el.tagName));
+  };
+  Array.from(sec.children).forEach(walk);
+  return parts.join("");
 }
 
 async function loadImg(img, file) {
