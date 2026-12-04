@@ -127,3 +127,21 @@ details.q.h { margin-left: 0; }
 .answers .sw button + button { border-left: 1px solid var(--line); }
 .answers .sw button.on { background: var(--ink); color: var(--card); }
 .answers .next:disabled { opacity: .45; }
+
+/* 見出し非表示トグル・混同4グループ・手動卒業 */
+.mt12 { margin-top: 12px; }
+.toggle-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 14px; color: var(--ink); cursor: pointer; }
+.toggle-row input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); flex: none; }
+.grp-head { margin-top: 12px; font-size: 13px; color: var(--muted); }
+.grp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+.grp-btn { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 9px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); text-align: left; font-size: 13px; font-weight: 600; }
+.grp-btn small { font-size: 11px; font-weight: 400; color: var(--muted); }
+.grp-btn:disabled { opacity: .45; cursor: default; }
+.chip.grad { background: var(--okbg); color: var(--ok); }
+.grad-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.qbody-actions { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.qbody-actions .solve { margin-top: 0; }
+.grad-btn { border: 1px solid var(--line); background: var(--card); color: var(--muted); border-radius: 8px; padding: 4px 12px; font-size: 13px; }
+.grad-btn.on { border-color: var(--ok); background: var(--okbg); color: var(--ok); font-weight: 600; }
+textarea#grad-io { width: 100%; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); resize: vertical; }
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
