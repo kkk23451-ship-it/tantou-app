@@ -867,7 +867,7 @@ async function boot() {
   runSync();
   addEventListener("online", () => runSync());
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { runSync(); if (view !== "settings") updateBar(); } });
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 }
 boot();

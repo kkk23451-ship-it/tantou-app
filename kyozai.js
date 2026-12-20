@@ -474,5 +474,5 @@ $("#ktoc").onclick = () => {
 };
 window.addEventListener("hashchange", show);
 if ("scrollRestoration" in history) history.scrollRestoration = "manual";
-if ("serviceWorker" in navigator && !DEV) navigator.serviceWorker.register("sw.js").catch(() => {});
+if ("serviceWorker" in navigator && !DEV) navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {});
 show();
