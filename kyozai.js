@@ -19,6 +19,9 @@ const shas = { get() { try { return JSON.parse(localStorage.getItem("kz.shas") |
 let curFile = null;      // 表示中のファイル（zaikei/ からの相対パス。例 text/c25.html）
 let imgURLs = [];
 let target = "";         // 飛んだ先。図が後から読み込まれて位置がずれたら、読み手が動かすまで合わせ直す
+const NOTION_BASE = "https://www.notion.so/";
+let notionLinks = null;
+let notionRefreshed = false;
 ["touchstart", "wheel", "keydown"].forEach((ev) => window.addEventListener(ev, () => { target = ""; }, { passive: true }));
 
 function toast(t) { const el = $("#ktoast"); el.textContent = t; el.classList.add("on"); setTimeout(() => el.classList.remove("on"), 1600); }
@@ -145,6 +148,7 @@ async function show() {
     }
     render(text, file);
     curFile = file;
+    loadNotionLinks(file);
     refreshIfChanged(file).then((changed) => {
       if (changed && curFile === file) { getText(file).then((t) => { render(t, file); jump(parseHash().anchor, false); toast("新しい版にしました"); }); }
     });
@@ -224,6 +228,59 @@ function render(text, file) {
       mon.before(jumpLink(kaito.id, "→ 解答へ"));
       kaito.after(jumpLink(sec.id, "← 問題へ"));
     });
+  }
+  if (notionLinks) injectNotionLinks(box, file);
+}
+
+// 非公開リポジトリの notion_links.json に基づき、各問題・例題の見出しへ Notion リンクを冪等に差し込む
+function injectNotionLinks(box, file) {
+  box.querySelectorAll(".klink-notion").forEach((el) => el.remove());
+  if (!notionLinks) return;
+  const stem = file.replace(/\.html$/, "");
+  const appendNotion = (el, key) => {
+    const v = notionLinks[key];
+    if (!v) return;
+    const ids = (Array.isArray(v) ? v : [v]).filter((x) => typeof x === "string" && /^[0-9a-f]{32}$/i.test(x));
+    ids.forEach((id, i) => {
+      const a = document.createElement("a");
+      a.className = "klink klink-notion";
+      a.href = `${NOTION_BASE}${id}`;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.title = "Notionの問題ページを開く";
+      a.textContent = ids.length === 1 ? "📝" : `📝${i + 1}`;
+      a.onclick = (ev) => { ev.stopPropagation(); };
+      el.appendChild(a);
+    });
+  };
+  if (file.startsWith("text/")) {
+    box.querySelectorAll("section.rei[id]").forEach((sec) => {
+      const h = sec.querySelector(":scope > h4");
+      if (h) appendNotion(h, `${stem}/${sec.id}`);
+    });
+  } else if (file.startsWith("contre/") || file.startsWith("kobetsu/")) {
+    box.querySelectorAll("h2[id]").forEach((h) => {
+      if (/^mon[\d-]+$/.test(h.id)) appendNotion(h, `${stem}/${h.id}`);
+    });
+  }
+}
+
+async function loadNotionLinks(file) {
+  try {
+    if (!notionLinks) {
+      notionLinks = JSON.parse(await getText("notion_links.json"));
+    }
+    if (curFile === file) injectNotionLinks($("#kmain"), file);
+  } catch {}
+  if (!notionRefreshed) {
+    notionRefreshed = true;
+    refreshIfChanged("notion_links.json").then(async (changed) => {
+      if (!changed) return;
+      try {
+        notionLinks = JSON.parse(await getText("notion_links.json"));
+        if (curFile === file) injectNotionLinks($("#kmain"), file);
+      } catch {}
+    }).catch(() => {});
   }
 }
 
