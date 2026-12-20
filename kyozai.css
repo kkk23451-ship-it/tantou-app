@@ -23,5 +23,6 @@ nav.toc.hidden { display: none; }
 h2[id], h3[id], section.rei[id], .pg[id], [id] { scroll-margin-top: 56px; }
 .ktok { font-family: -apple-system, "Hiragino Sans", sans-serif; font-size: 15px; }
 .ktok input { width: 100%; font-size: 16px; padding: 8px; margin: 8px 0; border: 1px solid var(--kline); border-radius: 8px; }
-#kmain p.jump { text-align: right; font-size: .85em; margin: 0 0 .6em; }
-.klink-notion { text-decoration: none; user-select: none; -webkit-user-select: none; padding: 2px 4px; opacity: .75; }
+#kmain p.notion-bar { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; margin: .2em 0 .6em; user-select: none; -webkit-user-select: none; }
+#kmain a.notion-btn { display: inline-flex; align-items: center; gap: 4px; padding: 4px 11px; border: 1px solid var(--kline); border-radius: 999px; background: var(--kbg); color: var(--acc, var(--kink)); font-family: -apple-system, "Hiragino Sans", sans-serif; font-size: .82em; font-weight: 500; text-decoration: none; line-height: 1.4; -webkit-tap-highlight-color: transparent; }
+#kmain a.notion-btn:active { opacity: .65; }

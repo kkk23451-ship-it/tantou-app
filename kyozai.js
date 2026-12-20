@@ -206,17 +206,9 @@ function render(text, file) {
       el.appendChild(button("🔗", "リンクをコピー", () => copy(linkTo(file, id), "リンク")));
     }
   });
-  if (isMondai) {
-    box.querySelectorAll("h2[id]").forEach((h) => {
-      const m = /^(mon|kai)([\d-]+)$/.exec(h.id);
-      if (!m) return;
-      const other = (m[1] === "mon" ? "kai" : "mon") + m[2];
-      const next = h.nextElementSibling;
-      if ((next && next.classList.contains("jump")) || !box.querySelector(`[id="${other}"]`)) return;
-      h.after(jumpLink(other, m[1] === "mon" ? "→ 解答へ" : "← 問題へ"));
-    });
-  }
-  // テキストの例題：問題と解答の行き来と、問題文と回答のコピー（教材の HTML は変えず、ここで足す）
+  // HTML 直書きの「問題へ」「解答へ」リンクを除去（Notion リンクへ置き換える）
+  box.querySelectorAll("p.jump").forEach((el) => el.remove());
+  // テキストの例題：問題文と回答のコピー（教材の HTML は変えず、ここで足す）
   if (file.startsWith("text/")) {
     box.querySelectorAll("section.rei[id]").forEach((sec) => {
       const mon = sec.querySelector(":scope > .mon");
@@ -225,42 +217,55 @@ function render(text, file) {
       if (!mon || !kaito || !title) return;
       kaito.id = `${sec.id}-kai`;
       title.appendChild(button("📋", "問題文と回答をコピー", () => copy(reiText(sec), "問題文と回答")));
-      mon.before(jumpLink(kaito.id, "→ 解答へ"));
-      kaito.after(jumpLink(sec.id, "← 問題へ"));
     });
   }
   if (notionLinks) injectNotionLinks(box, file);
 }
 
-// 非公開リポジトリの notion_links.json に基づき、各問題・例題の見出しへ Notion リンクを冪等に差し込む
+// 非公開リポジトリの notion_links.json に基づき、問題・解答それぞれの直下へ Notion ピルボタンを冪等に差し込む
 function injectNotionLinks(box, file) {
-  box.querySelectorAll(".klink-notion").forEach((el) => el.remove());
+  box.querySelectorAll(".notion-bar, .klink-notion").forEach((el) => el.remove());
   if (!notionLinks) return;
   const stem = file.replace(/\.html$/, "");
-  const appendNotion = (el, key) => {
+  const makeNotionBar = (key) => {
     const v = notionLinks[key];
-    if (!v) return;
+    if (!v) return null;
     const ids = (Array.isArray(v) ? v : [v]).filter((x) => typeof x === "string" && /^[0-9a-f]{32}$/i.test(x));
+    if (!ids.length) return null;
+    const p = document.createElement("p");
+    p.className = "notion-bar gen";
     ids.forEach((id, i) => {
       const a = document.createElement("a");
-      a.className = "klink klink-notion";
+      a.className = "notion-btn";
       a.href = `${NOTION_BASE}${id}`;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
       a.title = "Notionの問題ページを開く";
-      a.textContent = ids.length === 1 ? "📝" : `📝${i + 1}`;
+      a.textContent = ids.length === 1 ? "Notionを開く ↗" : `Notionを開く ${i + 1} ↗`;
       a.onclick = (ev) => { ev.stopPropagation(); };
-      el.appendChild(a);
+      p.appendChild(a);
     });
+    return p;
   };
   if (file.startsWith("text/")) {
     box.querySelectorAll("section.rei[id]").forEach((sec) => {
-      const h = sec.querySelector(":scope > h4");
-      if (h) appendNotion(h, `${stem}/${sec.id}`);
+      const key = `${stem}/${sec.id}`;
+      const mon = sec.querySelector(":scope > .mon");
+      const kaito = sec.querySelector(":scope > p.kaito");
+      if (mon || kaito) {
+        if (mon) { const b = makeNotionBar(key); if (b) mon.before(b); }
+        if (kaito) { const b = makeNotionBar(key); if (b) kaito.after(b); }
+      } else {
+        const h = sec.querySelector(":scope > h4");
+        if (h) { const b = makeNotionBar(key); if (b) h.after(b); }
+      }
     });
   } else if (file.startsWith("contre/") || file.startsWith("kobetsu/")) {
     box.querySelectorAll("h2[id]").forEach((h) => {
-      if (/^mon[\d-]+$/.test(h.id)) appendNotion(h, `${stem}/${h.id}`);
+      const m = /^(mon|kai)([\d-]+)$/.exec(h.id);
+      if (!m) return;
+      const b = makeNotionBar(`${stem}/mon${m[2]}`);
+      if (b) h.after(b);
     });
   }
 }
@@ -289,13 +294,6 @@ function button(label, title, onclick) {
   b.className = "klink"; b.type = "button"; b.textContent = label; b.title = title;
   b.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); onclick(); };
   return b;
-}
-
-function jumpLink(anchor, label) {
-  const p = document.createElement("p"); p.className = "jump gen";
-  const a = document.createElement("a"); a.href = `#${anchor}`; a.textContent = label;
-  p.appendChild(a);
-  return p;
 }
 
 // 例題（section.rei）を文字にする。問題と解答の間に区切りの線を入れる
