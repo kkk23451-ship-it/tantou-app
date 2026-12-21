@@ -219,7 +219,63 @@ function render(text, file) {
       title.appendChild(button("📋", "問題文と回答をコピー", () => copy(reiText(sec), "問題文と回答")));
     });
   }
+  if (file.startsWith("contre/")) maskContreJournals(box);
   if (notionLinks) injectNotionLinks(box, file);
+}
+
+// コントレ問題文（mon*）の仕訳表をデフォルトで隠し、個別／一括で開閉できるようにする（解答 kai* は触らない）
+function maskContreJournals(box) {
+  box.querySelectorAll("h2[id]").forEach((h) => {
+    if (!/^mon[\d-]+$/.test(h.id)) return;
+    const tables = [];
+    for (let el = h.nextElementSibling; el; el = el.nextElementSibling) {
+      if (el.tagName === "H2" || el.tagName === "H1") break;
+      if (el.tagName === "TABLE" && el.classList.contains("sw")) tables.push(el);
+      else if (el.querySelectorAll) el.querySelectorAll("table.sw").forEach((t) => tables.push(t));
+    }
+    if (!tables.length) return;
+    const bar = document.createElement("p");
+    bar.className = "sw-bar gen";
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = "sw-all-btn";
+    bar.appendChild(allBtn);
+    const items = tables.map((tbl) => {
+      tbl.classList.add("sw-hidden");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sw-mask gen";
+      btn.setAttribute("aria-expanded", "false");
+      btn.textContent = "仕訳を隠しています（タップで表示）";
+      tbl.before(btn);
+      const setOpen = (open) => {
+        tbl.classList.toggle("sw-hidden", !open);
+        btn.classList.toggle("is-open", open);
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        btn.textContent = open ? "仕訳を隠す" : "仕訳を隠しています（タップで表示）";
+      };
+      btn.onclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setOpen(tbl.classList.contains("sw-hidden"));
+        syncAllBtn();
+      };
+      return { tbl, setOpen };
+    });
+    const syncAllBtn = () => {
+      const hasHidden = items.some((x) => x.tbl.classList.contains("sw-hidden"));
+      allBtn.textContent = hasHidden ? "仕訳をすべて表示" : "仕訳をすべて隠す";
+    };
+    allBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const openAll = items.some((x) => x.tbl.classList.contains("sw-hidden"));
+      items.forEach((x) => x.setOpen(openAll));
+      syncAllBtn();
+    };
+    syncAllBtn();
+    h.after(bar);
+  });
 }
 
 // 非公開リポジトリの notion_links.json に基づき、問題・解答それぞれの直下へ Notion ピルボタンを冪等に差し込む
