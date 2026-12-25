@@ -143,5 +143,10 @@ details.q.h { margin-left: 0; }
 .qbody-actions .solve { margin-top: 0; }
 .grad-btn { border: 1px solid var(--line); background: var(--card); color: var(--muted); border-radius: 8px; padding: 4px 12px; font-size: 13px; }
 .grad-btn.on { border-color: var(--ok); background: var(--okbg); color: var(--ok); font-weight: 600; }
+.cs-btn { display: inline-flex; align-items: center; border: 1px solid var(--accent); background: var(--card); color: var(--accent); border-radius: 8px; padding: 4px 12px; font-size: 13px; font-weight: 600; text-decoration: none; -webkit-tap-highlight-color: transparent; }
+.cs-btn:active { opacity: .65; }
+.cs-links { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 10px; }
+.cs-link-btn { display: flex; align-items: center; justify-content: center; min-height: 40px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--accent); font-size: 13px; font-weight: 600; text-decoration: none; -webkit-tap-highlight-color: transparent; }
+.cs-link-btn:active { opacity: .65; }
 textarea#grad-io { width: 100%; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); resize: vertical; }
 .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }

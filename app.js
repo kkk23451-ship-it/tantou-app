@@ -406,9 +406,11 @@ function gauge(v) {
   const pct = Math.round(v * 100);
   return `<span class="gauge" title="習熟度 ${pct}%"><span style="width:${pct}%"></span></span>`;
 }
+const CS_RE = /^c\d{2}(?:-\d{2})?(?:\/[A-Za-z0-9_-]+)?$/;
 function answerHtml(q) {
   const tf = q.v === "正しい" || q.v === "誤り";
-  return `<div class="head">解答：${esc(tf ? q.v : q.b)}</div>
+  const ans = tf ? q.v : (q.b || q.v || "");
+  return `${ans ? `<div class="head">解答：${esc(ans)}</div>` : ""}
     ${tf && q.b ? `<div class="basis">${esc(q.b)}</div>` : ""}
     <div class="qtext">${explain(q.e) || '<p class="muted">（解説なし）</p>'}</div>`;
 }
@@ -448,7 +450,7 @@ function renderQuiz() {
   const s = stats.get(q.id);
   const r = reachRatio(q);
   const tf = q.v === "正しい" || q.v === "誤り";
-  const maskHead = hideHead && cur.stage === "q" && (scope.type === "all" || scope.type === "grp");
+  const maskHead = hideHead && cur.stage === "q" && (scope.type === "all" || scope.type === "grp" || scope.type === "ch");
   const headChip = maskHead ? "" : `<span class="chip">第${q.ch}章 ${q.no ? "問題" + q.no : esc(q.id)}</span>`;
   const secLine = maskHead ? "" : `<div class="meta">${esc(q.sec)}</div>`;
   let body = `<div class="card"><div class="meta">${headChip}${chips(q)}${inQuota(q) ? '<span class="chip quota">ノルマ</span>' : ""}${isGrad(q.id) ? '<span class="chip grad">卒業</span>' : ""}</div>
@@ -468,9 +470,10 @@ function renderQuiz() {
   } else {
     const gradNow = isGrad(q.id);
     const willAutoUngrad = gradNow && picked && cur.ok === 0 && !cur.gradSetOn;
+    const csLink = q.cs && CS_RE.test(q.cs) ? `<a id="cs-jump" class="cs-btn" href="kyozai.html#consama/${esc(q.cs)}">📖 コンサマ</a>` : "";
     body += `<div class="result ${picked ? (cur.ok ? "ok" : "ng") : ""}">
       ${picked && tf ? `<div class="mark">${cur.ok ? "○ 正解" : "× 不正解"}</div>` : ""}${answerHtml(q)}</div>
-      <div class="grad-row"><button id="grad-toggle" class="grad-btn${gradNow ? " on" : ""}">${gradNow ? "卒業を解除" : "この問題を卒業"}</button>${willAutoUngrad ? `<span class="note">×で記録すると卒業が解除されます</span>` : ""}</div>
+      <div class="grad-row"><button id="grad-toggle" class="grad-btn${gradNow ? " on" : ""}">${gradNow ? "卒業を解除" : "この問題を卒業"}</button>${csLink}${willAutoUngrad ? `<span class="note">×で記録すると卒業が解除されます</span>` : ""}</div>
       <label class="f" for="memo">メモ</label><textarea id="memo" rows="3" placeholder="この問題のメモ">${esc(memos.get(q.id) || "")}</textarea>`;
     // 「次へ」はスイッチの上に足す。スイッチは下端に固定なので、答える前と位置も大きさも変わらない
     buttons = `<button class="primary next" data-a="next"${picked ? "" : " disabled"}>次へ</button>` + swHtml;
@@ -493,6 +496,14 @@ function renderQuiz() {
     setCur({ ...cur, gradSetOn: next });
     renderQuiz();
   };
+  const cj = $("#cs-jump");
+  if (cj) cj.addEventListener("click", () => {
+    saveMemo(q);
+    try {
+      sessionStorage.setItem("tt.csJump", "1");
+      sessionStorage.setItem("tt.retState", JSON.stringify({ recent, grpCursor, fromView: view }));
+    } catch {}
+  });
   const m = $("#memo");
   if (m) { m.addEventListener("blur", () => saveMemo(q)); m.addEventListener("input", () => store.set("memoDraft", { id: q.id, m: m.value })); const d = store.get("memoDraft", null); if (d && d.id === q.id) m.value = d.m; }
 }
@@ -584,7 +595,8 @@ function renderList() {
   }).join("");
   let html = `<div class="card total"><div class="row0"><span class="name">全体</span>${gauge(all.m)}<span class="pct">${Math.round(all.m * 100)}%</span></div>
     <div class="top-actions"><button data-sc='{"type":"all"}'>今日のノルマから解く（残り${all.left}）</button></div>
-    <label class="toggle-row"><input id="hide-head-list" type="checkbox"${hideHead ? " checked" : ""}><span>解答前に章・節・問番を隠す（おまかせ／混同G）</span></label>
+    <div class="cs-links"><a class="cs-link-btn" href="kyozai.html#consama">📖 財理コンサマ</a><a class="cs-link-btn" href="kyozai.html#consama_kigyo">📖 企業法コンサマ</a></div>
+    <label class="toggle-row"><input id="hide-head-list" type="checkbox"${hideHead ? " checked" : ""}><span>解答前に章・節・問番を隠す（おまかせ／混同G／章）</span></label>
     <div class="grp-head">混同グループ演習（既習2章以上で起動）</div>
     <div class="grp-grid">${grpBtns}</div></div>`;
   for (const [ch, c] of chs) {
@@ -730,7 +742,7 @@ function renderSettings() {
     <p class="note" id="msg"></p>
     <button class="btn sub" id="sync-now">今すぐ同期</button></div>
     <div class="card mt12">
-      <label class="toggle-row"><input id="hide-head-set" type="checkbox"${hideHead ? " checked" : ""}><span>解答前に章・節・問番を隠す（おまかせ／混同G）</span></label>
+      <label class="toggle-row"><input id="hide-head-set" type="checkbox"${hideHead ? " checked" : ""}><span>解答前に章・節・問番を隠す（おまかせ／混同G／章）</span></label>
       <label class="f" for="grad-io">手動卒業の控え（端末ローカル保存のJSON配列）</label>
       <textarea id="grad-io" rows="3" placeholder='["1-1","2-3"]'>${esc(gradJson)}</textarea>
       <div class="btn-row"><button class="btn sub" id="grad-copy">控えをコピー</button><button class="btn sub" id="grad-load">この内容で復元</button></div>
@@ -822,13 +834,23 @@ async function runSync(verbose) {
         const cur0 = await gh(`/logs/${device}.json`);
         let sha, remote = [];
         if (cur0.ok) { const j = await cur0.json(); sha = j.sha; remote = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(j.content.replace(/\n/g, "")), (c) => c.charCodeAt(0)))); }
-        const seen = new Set(remote.map((x) => x.t + x.i));
-        const merged = remote.concat((logs[device] || []).filter((x) => !seen.has(x.t + x.i))).sort((a, b) => a.t - b.t);
+        const logKey = (x) => `${x.t}|${x.i}|${x.m !== undefined ? "m" : "r"}`;
+        const seen = new Set(remote.map(logKey));
+        const localSnap = (logs[device] || []).slice();
+        const merged = remote.concat(localSnap.filter((x) => !seen.has(logKey(x)))).sort((a, b) => a.t - b.t);
+        const sentKeys = new Set(merged.map(logKey));
         const put = await gh(`/logs/${device}.json`, {
           method: "PUT", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: `log ${device}`, content: b64(JSON.stringify(merged)), ...(sha ? { sha } : {}) }),
         });
-        if (put.ok) { logs[device] = merged; pending = []; changed = true; break; }
+        if (put.ok) {
+          const addedLocal = (logs[device] || []).filter((x) => !sentKeys.has(logKey(x)));
+          logs[device] = merged.concat(addedLocal).sort((a, b) => a.t - b.t);
+          pending = pending.filter((x) => !sentKeys.has(logKey(x)));
+          changed = true;
+          if (pending.length) scheduleSync();
+          break;
+        }
         if (put.status !== 409 && put.status !== 422) throw new Error(`送信 ${put.status}`);
       }
     }
@@ -862,12 +884,26 @@ async function boot() {
     try { const r = await fetch("dev/questions.json", { cache: "no-store" }); if (r.ok) { text = await r.text(); await cacheData.set("questions.json", text); } } catch {}
   }
   if (text) loadQuestions(text);
+  try {
+    const rawRet = sessionStorage.getItem("tt.retState");
+    if (rawRet) {
+      sessionStorage.removeItem("tt.retState");
+      const ret = JSON.parse(rawRet);
+      if (Array.isArray(ret.recent)) recent = ret.recent;
+      if (ret.grpCursor && typeof ret.grpCursor === "object") grpCursor = ret.grpCursor;
+      if (ret.fromView) view = ret.fromView;
+    }
+  } catch {}
   showSync();
-  if (!text && !store.get("token", "")) renderSettings(); else renderQuiz();
+  if (!text && !store.get("token", "")) renderSettings();
+  else if (view === "list") renderList();
+  else if (view === "history") renderHistory();
+  else if (view === "settings") renderSettings();
+  else renderQuiz();
   runSync();
   addEventListener("online", () => runSync());
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { runSync(); if (view !== "settings") updateBar(); } });
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {});
+  if ("serviceWorker" in navigator && !DEV) navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 }
 boot();
