@@ -52,9 +52,14 @@ body.is-consama {
   --cs-hit-line: #2f5fd0;
   --cs-gap-bg: #f7f4ec;
   --cs-gap-line: #9a6b24;
-  --cs-x-bg: #fbe9e7;
-  --cs-x-fg: #b83224;
-  --cs-star-fg: #d99100;
+  --cs-miss0-ink: #6b6f76;
+  --cs-miss1-bg: #fff2e8;
+  --cs-miss1-border: #e07b39;
+  --cs-miss1-ink: #b34712;
+  --cs-miss2-bg: #c93b33;
+  --cs-miss2-border: #b02d26;
+  --cs-miss2-ink: #ffffff;
+  --cs-miss2-line: #c93b33;
   margin: 0;
   font: 14px/1.65 "Hiragino Sans", "Yu Gothic", "Meiryo", sans-serif;
   color: var(--fg);
@@ -74,9 +79,14 @@ body.is-consama {
     --cs-hit-line: #7aa2ff;
     --cs-gap-bg: #221f19;
     --cs-gap-line: #d4a14c;
-    --cs-x-bg: #3a2120;
-    --cs-x-fg: #ff8e85;
-    --cs-star-fg: #f0b940;
+    --cs-miss0-ink: #9a9ca1;
+    --cs-miss1-bg: #3a261c;
+    --cs-miss1-border: #d98245;
+    --cs-miss1-ink: #f5ad73;
+    --cs-miss2-bg: #8f302b;
+    --cs-miss2-border: #b84a44;
+    --cs-miss2-ink: #ffeaea;
+    --cs-miss2-line: #d45d56;
   }
 }
 body.is-consama * { box-sizing: border-box; }
@@ -115,7 +125,8 @@ body.is-consama #kmain .fig-notes li { margin: .2em 0; }
 body.is-consama #kmain .fr { display: inline-flex; flex-direction: column; vertical-align: middle; text-align: center; font-size: .85em; line-height: 1.15; margin: 0 2px; }
 body.is-consama #kmain .fr > span:first-child { border-bottom: 1px solid var(--fg); padding: 0 2px; }
 body.is-consama #kmain .cs-sec { margin-bottom: 1.0em; }
-body.is-consama #kmain .cs-item { margin-bottom: .75em; padding: 2px 4px; border-radius: 4px; }
+body.is-consama #kmain .cs-item { margin-bottom: .75em; padding: 2px 4px 2px 6px; border-left: 3px solid transparent; border-radius: 4px; }
+body.is-consama #kmain .cs-item[data-miss-lv="2"] { border-left-color: var(--cs-miss2-line); }
 body.is-consama #kmain .cs-hidden { display: none !important; }
 
 /* 目次ページ（consama/index.html・consama_kigyo/index.html） */
@@ -129,6 +140,8 @@ body.is-consama #kmain nav.cs-root-nav a.on { background: var(--fg); color: var(
 
 /* 未掲載A・B補完枠（原本と一目で識別） */
 body.is-consama #kmain aside.cs-gap { margin: .65em 0; padding: 8px 10px; border: 1px dashed var(--cs-gap-line); border-left: 4px solid var(--cs-gap-line); background: var(--cs-gap-bg); border-radius: 4px; }
+body.is-consama #kmain aside.cs-gap[data-miss-lv="1"] { border-left-color: var(--cs-miss1-border); }
+body.is-consama #kmain aside.cs-gap[data-miss-lv="2"] { border-left-color: var(--cs-miss2-line); }
 body.is-consama #kmain .cs-gap-basis { font-size: .78em; color: var(--kmuted); margin: 2px 0 4px; }
 
 /* デジタル赤シート（ゼロCLS：display:none 禁止。26ファイル内 .zh .mask を #kmain 詳細度で上書き） */
@@ -181,7 +194,7 @@ body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk:not(.is-open) {
 }
 body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk:not(.is-open) b,
 body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk:not(.is-open) u,
-body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk:not(.is-open) span:not(.cs-xbadge):not(.cs-star),
+body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk:not(.is-open) span,
 body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk:not(.is-open) td,
 body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk:not(.is-open) .mask,
 body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk:not(.is-open) .zh .mask {
@@ -214,16 +227,18 @@ body.is-consama #kmain[data-cs-mode="all"] .cs-all-blk.is-open .zh .mask {
 }
 body.is-consama #kmain .cs-hit { animation: csHitPulse 2.5s ease-out; border-radius: 4px; }
 
-/* 注入UI（★、×バッジ、Notionノート、図拡大バー、下部固定 #csbar） */
+/* 注入UI（間違い回数 − / × N、Notionノート、図拡大バー、下部固定 #csbar） */
 body.is-consama #kmain .cs-head-tools { display: inline-flex; align-items: center; gap: 4px; flex: none; margin-left: 4px; }
-body.is-consama #kmain button.cs-star { background: none; border: 1px solid var(--kline); border-radius: 6px; padding: 1px 6px; min-height: 26px; font-size: 14px; line-height: 1.2; color: var(--kmuted); cursor: pointer; -webkit-tap-highlight-color: transparent; }
-body.is-consama #kmain button.cs-star[aria-pressed="true"] { color: var(--cs-star-fg); border-color: var(--cs-star-fg); }
-body.is-consama #kmain button.cs-xbadge { background: var(--cs-x-bg); color: var(--cs-x-fg); border: 1px solid var(--cs-x-fg); border-radius: 999px; padding: 1px 7px; min-height: 24px; font-size: 12px; font-weight: 700; line-height: 1.2; cursor: pointer; -webkit-tap-highlight-color: transparent; white-space: nowrap; }
+body.is-consama #kmain button.miss-dec { display: none; align-items: center; justify-content: center; min-width: 26px; height: 28px; padding: 0 4px; border: 1px solid var(--kline); border-radius: 7px; background: var(--bg); color: var(--kmuted); font: inherit; font-size: 14px; font-weight: 700; line-height: 1; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+body.is-consama #kmain button.miss-dec.show { display: inline-flex; }
+body.is-consama #kmain button.miss-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; height: 28px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--kline); background: var(--bg); color: var(--cs-miss0-ink); font: inherit; font-size: 12px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap; -webkit-tap-highlight-color: transparent; transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
+body.is-consama #kmain button.miss-btn[data-miss-lv="1"] { background: var(--cs-miss1-bg); border-color: var(--cs-miss1-border); color: var(--cs-miss1-ink); }
+body.is-consama #kmain button.miss-btn[data-miss-lv="2"] { background: var(--cs-miss2-bg); border-color: var(--cs-miss2-border); color: var(--cs-miss2-ink); }
 body.is-consama #kmain a.klink-note { display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid var(--kline); border-radius: 6px; color: var(--kacc); font-size: 12px; font-weight: 500; text-decoration: none; white-space: nowrap; }
 body.is-consama #kmain .zh-bar { display: flex; justify-content: flex-end; margin: .45em 0 .15em; }
 body.is-consama #kmain button.zh-zoom-btn { background: var(--kbg); color: var(--kink); border: 1px solid var(--kline); border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-body.is-consama #kmain .cs-empty-star { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; margin: 8px 0; border: 1px solid var(--kline); border-radius: 8px; background: var(--shade); font-size: 13px; }
-body.is-consama #kmain .cs-empty-star button { padding: 4px 10px; border: 1px solid var(--kacc); border-radius: 6px; background: transparent; color: var(--kacc); font-size: 12px; cursor: pointer; white-space: nowrap; }
+body.is-consama #kmain .cs-empty-miss { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; margin: 8px 0; border: 1px solid var(--kline); border-radius: 8px; background: var(--shade); font-size: 13px; }
+body.is-consama #kmain .cs-empty-miss button { padding: 4px 10px; border: 1px solid var(--kacc); border-radius: 6px; background: transparent; color: var(--kacc); font-size: 12px; cursor: pointer; white-space: nowrap; }
 
 #csbar { display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 6;
   background: var(--kbg); color: var(--kink); border-top: 1px solid var(--kline);
@@ -235,5 +250,6 @@ body.is-consama #kmain .cs-empty-star button { padding: 4px 10px; border: 1px so
 #csbar .cs-seg button { background: none; border: 0; padding: 6px 10px; min-height: 36px; font-size: 13px; color: var(--kmuted); cursor: pointer; -webkit-tap-highlight-color: transparent; }
 #csbar .cs-seg button + button { border-left: 1px solid var(--kline); }
 #csbar .cs-seg button.on { background: var(--kink); color: var(--kbg); font-weight: 700; }
-#csbar .cs-act { background: none; border: 1px solid var(--kline); border-radius: 8px; padding: 6px 8px; min-height: 36px; font-size: 12px; color: var(--kink); cursor: pointer; white-space: nowrap; -webkit-tap-highlight-color: transparent; }
-#csbar .cs-act.on { border-color: var(--cs-star-fg, #d99100); color: var(--cs-star-fg, #d99100); font-weight: 700; }
+#csbar .cs-act { background: none; border: 1px solid var(--kline); border-radius: 8px; padding: 6px 8px; min-height: 36px; font-size: 12px; color: var(--kink); font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap; -webkit-tap-highlight-color: transparent; }
+#csbar .cs-act.on { border-color: var(--cs-miss1-border, #e07b39); color: var(--cs-miss1-ink, #b34712); background: var(--cs-miss1-bg, #fff2e8); font-weight: 700; }
+#csbar .cs-act.on-lv2 { border-color: var(--cs-miss2-border, #b02d26); color: var(--cs-miss2-ink, #ffffff); background: var(--cs-miss2-bg, #c93b33); font-weight: 700; }

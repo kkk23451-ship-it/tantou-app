@@ -24,15 +24,17 @@ const shas = {
   get() { try { return JSON.parse(localStorage.getItem("kz.shas") || "{}"); } catch { return {}; } },
   set(v) { try { localStorage.setItem("kz.shas", JSON.stringify(v)); } catch {} },
 };
-const starsStore = {
+const missStore = {
   get() {
     try {
-      const v = JSON.parse(localStorage.getItem("kz.stars") || "{}");
+      const v = JSON.parse(localStorage.getItem("kz.miss") || "{}");
       return v && typeof v === "object" && !Array.isArray(v) ? v : {};
     } catch { return {}; }
   },
-  set(v) { try { localStorage.setItem("kz.stars", JSON.stringify(v)); } catch {} },
+  set(v) { try { localStorage.setItem("kz.miss", JSON.stringify(v)); } catch {} },
 };
+const missCountOf = (map, key) => Math.max(0, Math.floor(Number(map[key]) || 0));
+const missLevelOf = (c) => (c >= 2 ? "2" : (c === 1 ? "1" : "0"));
 
 let curRoute = null;     // { root, relPath, anchor }
 let imgURLs = [];
@@ -41,9 +43,7 @@ let notionLinks = null;  // 財計用 notion_links.json
 let notionRefreshed = false;
 let csNoteLinks = {};    // root → { key: url }
 let csMode = "red";      // "off" | "red" | "all"
-let csStarOnly = false;
-let csQuestionsCache = null; // 財理コンサマ × バッジ用の questions 配列
-let csQuestionsPromise = null;
+let csMinMiss = 0;       // 0 = 全表示, 1 = ×1+, 2 = ×2+
 let toastTimer = null;
 let hitTimer = null;
 let px = 0, py = 0, pActive = false;
@@ -256,14 +256,14 @@ function ensureChrome() {
     toggleAll.textContent = "全開";
     toggleAll.onclick = () => toggleAllCurrentMode();
 
-    const starBtn = document.createElement("button");
-    starBtn.id = "cs-star-filter";
-    starBtn.className = "cs-act";
-    starBtn.type = "button";
-    starBtn.textContent = "★のみ (0/0)";
-    starBtn.onclick = () => { csStarOnly = !csStarOnly; applyCsState(); };
+    const missBtn = document.createElement("button");
+    missBtn.id = "cs-miss-filter";
+    missBtn.className = "cs-act";
+    missBtn.type = "button";
+    missBtn.textContent = "×のみ 0/0";
+    missBtn.onclick = () => cycleMissFilter();
 
-    csbarEl.append(seg, toggleAll, starBtn);
+    csbarEl.append(seg, toggleAll, missBtn);
     document.body.appendChild(csbarEl);
   }
 }
@@ -304,7 +304,7 @@ async function show() {
       if (sessionStorage.getItem("tt.csJump") === "1") {
         sessionStorage.removeItem("tt.csJump");
         csMode = "off";
-        csStarOnly = false;
+        csMinMiss = 0;
         fromQuizJump = true;
       }
     } catch {}
@@ -329,7 +329,6 @@ async function show() {
     render(text, route);
     if (isCsChapter) {
       loadConsamaNoteLinks(route);
-      if (route.root === "consama") applyConsamaXBadges(route);
       refreshIfChanged(route.root, route.relPath, "note_links.json").then(async ({ htmlChanged, noteChanged }) => {
         if (routeKeyOf(curRoute) !== routeKeyOf(route)) return;
         if (htmlChanged) {
@@ -338,7 +337,6 @@ async function show() {
           if (routeKeyOf(curRoute) !== routeKeyOf(route)) return;
           render(t, route);
           injectConsamaNoteLinks($("#kmain"), route);
-          if (route.root === "consama") applyConsamaXBadges(route);
           if (target) jump(parseHash().anchor, false, false, true);
           else window.scrollTo(0, prevY);
           toast("新しい版にしました");
@@ -423,7 +421,7 @@ function render(text, route) {
   // コンサマ目次ページ or 財計
   if (csbarEl) csbarEl.classList.remove("on");
   box.removeAttribute("data-cs-mode");
-  box.removeAttribute("data-cs-stars");
+  box.removeAttribute("data-cs-min-miss");
   if (!isZaikei) return;
 
   // ---------- 以下、既存財計の描画処理（100%非破壊維持） ----------
@@ -451,8 +449,8 @@ function render(text, route) {
   if (notionLinks) injectNotionLinks(box, route.relPath);
 }
 
-// ---------- コンサマ章描画（赤シート・★弱点・図ズーム・見出しボタン） ----------
-const starKeyOf = (route, itemId) => `${route.root}/${route.relPath.replace(/\.html$/, "")}#${itemId}`;
+// ---------- コンサマ章描画（赤シート・間違い回数・図ズーム・見出しボタン） ----------
+const missKeyOf = (route, itemId) => `${route.root}/${route.relPath.replace(/\.html$/, "")}#${itemId}`;
 
 function renderConsamaChapter(box, route) {
   // 1. 節見出し（h2）へ 🔗 コピーボタン（ノートボタンは injectConsamaNoteLinks で差し込む）
@@ -464,10 +462,9 @@ function renderConsamaChapter(box, route) {
     h2.appendChild(tools);
   });
 
-  // 2. 論点（.cs-item[id]、補完枠 aside.cs-gap.cs-item 含む）へ ☆/★ ボタン
-  const stars = starsStore.get();
+  // 2. 論点（.cs-item[id]、補完枠 aside.cs-gap.cs-item 含む）へ − / × N ボタン
   box.querySelectorAll(".cs-item[id]").forEach((item) => {
-    const sk = starKeyOf(route, item.id);
+    const mk = missKeyOf(route, item.id);
     let head = item.querySelector(":scope > .item-head");
     if (!head) {
       head = document.createElement("div");
@@ -479,27 +476,42 @@ function renderConsamaChapter(box, route) {
     }
     const tools = document.createElement("span");
     tools.className = "cs-head-tools gen";
-    const sb = document.createElement("button");
-    sb.type = "button";
-    sb.className = "cs-star gen";
-    sb.dataset.sk = sk;
-    const on = !!stars[sk];
-    sb.textContent = on ? "★" : "☆";
-    sb.setAttribute("aria-pressed", on ? "true" : "false");
-    sb.title = on ? "★を外す" : "弱点に★を付ける";
-    sb.onclick = (ev) => {
+
+    const decBtn = document.createElement("button");
+    decBtn.type = "button";
+    decBtn.className = "miss-dec gen";
+    decBtn.textContent = "−";
+    decBtn.setAttribute("aria-label", "間違い回数を1減らす");
+    decBtn.title = "間違い回数を1減らす";
+    decBtn.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      const cur = starsStore.get();
-      const next = !cur[sk];
-      if (next) cur[sk] = 1; else delete cur[sk];
-      starsStore.set(cur);
-      sb.textContent = next ? "★" : "☆";
-      sb.setAttribute("aria-pressed", next ? "true" : "false");
-      sb.title = next ? "★を外す" : "弱点に★を付ける";
+      const cur = missStore.get();
+      const next = Math.max(0, missCountOf(cur, mk) - 1);
+      if (next === 0) delete cur[mk]; else cur[mk] = next;
+      missStore.set(cur);
       applyCsState();
+      toast(next === 0 ? "間違い回数を 0 に戻しました" : `間違い回数を × ${next} に戻しました`, 1500);
     };
-    tools.appendChild(sb);
+
+    const missBtn = document.createElement("button");
+    missBtn.type = "button";
+    missBtn.className = "miss-btn gen";
+    missBtn.dataset.mk = mk;
+    missBtn.setAttribute("aria-label", "間違い回数を1増やす");
+    missBtn.title = "タップで間違い回数を+1";
+    missBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const cur = missStore.get();
+      const next = missCountOf(cur, mk) + 1;
+      cur[mk] = next;
+      missStore.set(cur);
+      applyCsState();
+      toast(`間違い回数を × ${next} に記録しました`, 1500);
+    };
+
+    tools.append(decBtn, missBtn);
     head.appendChild(tools);
 
     // 全隠しモード用ブロック付与（見出し・th は除外）
@@ -534,11 +546,22 @@ function renderConsamaChapter(box, route) {
   if (csNoteLinks[route.root]) injectConsamaNoteLinks(box, route);
 }
 
+function cycleMissFilter() {
+  const box = $("#kmain");
+  if (!box || !curRoute || !isConsamaRoot(curRoute.root) || curRoute.relPath === "index.html") return;
+  const misses = missStore.get();
+  const cnt2 = [...box.querySelectorAll(".cs-item[id]")]
+    .filter((item) => missCountOf(misses, missKeyOf(curRoute, item.id)) >= 2).length;
+  if (csMinMiss === 0) csMinMiss = 1;
+  else if (csMinMiss === 1 && cnt2 > 0) csMinMiss = 2;
+  else csMinMiss = 0;
+  applyCsState();
+}
+
 function applyCsState() {
   const box = $("#kmain");
   if (!box || !curRoute || !isConsamaRoot(curRoute.root) || curRoute.relPath === "index.html") return;
   box.dataset.csMode = csMode;
-  box.dataset.csStars = csStarOnly ? "1" : "0";
 
   // 下部バーボタン状態更新
   if (csbarEl) {
@@ -555,36 +578,62 @@ function applyCsState() {
     }
   }
 
-  // ★のみフィルタと件数更新
-  const stars = starsStore.get();
+  // 間違い回数表示・フィルタと件数更新（現在表示中の章のみ集計）
+  const misses = missStore.get();
   const items = [...box.querySelectorAll(".cs-item[id]")];
-  let starredCnt = 0;
-  items.forEach((item) => {
-    const on = !!stars[starKeyOf(curRoute, item.id)];
-    if (on) starredCnt++;
-    item.classList.toggle("cs-hidden", csStarOnly && !on);
+  let cnt1 = 0;
+  let cnt2 = 0;
+  const counts = items.map((item) => {
+    const c = missCountOf(misses, missKeyOf(curRoute, item.id));
+    const lv = missLevelOf(c);
+    if (c >= 1) cnt1++;
+    if (c >= 2) cnt2++;
+    item.dataset.missLv = lv;
+    const mb = item.querySelector(":scope > .item-head button.miss-btn");
+    if (mb) {
+      mb.dataset.missLv = lv;
+      mb.textContent = `× ${c}`;
+    }
+    const db = item.querySelector(":scope > .item-head button.miss-dec");
+    if (db) db.classList.toggle("show", c >= 1);
+    return c;
+  });
+
+  if (csMinMiss === 2 && cnt2 === 0) csMinMiss = cnt1 > 0 ? 1 : 0;
+  box.dataset.csMinMiss = String(csMinMiss);
+
+  items.forEach((item, i) => {
+    const c = counts[i];
+    const visible = csMinMiss === 0 || (csMinMiss === 1 && c >= 1) || (csMinMiss === 2 && c >= 2);
+    item.classList.toggle("cs-hidden", !visible);
   });
   box.querySelectorAll("section.cs-sec[id]").forEach((sec) => {
-    if (!csStarOnly) { sec.classList.remove("cs-hidden"); return; }
+    if (csMinMiss === 0) { sec.classList.remove("cs-hidden"); return; }
     const hasVisible = sec.querySelector(".cs-item[id]:not(.cs-hidden)");
     sec.classList.toggle("cs-hidden", !hasVisible);
   });
-  const starBtn = $("#cs-star-filter");
-  if (starBtn) {
-    starBtn.textContent = `★のみ (${starredCnt}/${items.length})`;
-    starBtn.classList.toggle("on", csStarOnly);
+
+  const missBtn = $("#cs-miss-filter");
+  if (missBtn) {
+    missBtn.classList.toggle("on", csMinMiss === 1);
+    missBtn.classList.toggle("on-lv2", csMinMiss === 2);
+    if (csMinMiss === 0) missBtn.textContent = `×のみ ${cnt1}/${items.length}`;
+    else if (csMinMiss === 1) missBtn.textContent = `×1+ (${cnt1}件)`;
+    else missBtn.textContent = `×2+ (${cnt2}件)`;
   }
-  // ★0件案内バナー
-  box.querySelectorAll(".cs-empty-star").forEach((el) => el.remove());
-  if (csStarOnly && starredCnt === 0) {
+
+  // 絞り込み0件案内バナー
+  box.querySelectorAll(".cs-empty-miss").forEach((el) => el.remove());
+  const matchCnt = csMinMiss === 1 ? cnt1 : (csMinMiss === 2 ? cnt2 : items.length);
+  if (csMinMiss > 0 && matchCnt === 0) {
     const banner = document.createElement("div");
-    banner.className = "cs-empty-star gen";
+    banner.className = "cs-empty-miss gen";
     const span = document.createElement("span");
-    span.textContent = "この章に★はありません";
+    span.textContent = "この章で間違えた論点はまだありません";
     const resetBtn = document.createElement("button");
     resetBtn.type = "button";
     resetBtn.textContent = "すべて表示に戻す";
-    resetBtn.onclick = () => { csStarOnly = false; applyCsState(); };
+    resetBtn.onclick = () => { csMinMiss = 0; applyCsState(); };
     banner.append(span, resetBtn);
     box.prepend(banner);
   }
@@ -672,106 +721,6 @@ async function loadConsamaNoteLinks(route) {
   }
   if (routeKeyOf(curRoute) === routeKeyOf(route)) {
     injectConsamaNoteLinks($("#kmain"), route);
-  }
-}
-
-// ---------- コンサマ × 回数バッジ（route.root === "consama" のみに厳格限定） ----------
-async function loadQuestionsForX() {
-  if (csQuestionsCache) return csQuestionsCache;
-  if (csQuestionsPromise) return csQuestionsPromise;
-  csQuestionsPromise = (async () => {
-    let text = null;
-    if (DEV) {
-      try {
-        const r = await fetch("dev/questions.json", { cache: "no-store" });
-        if (r.ok) text = await r.text();
-      } catch {}
-      if (!text) {
-        try {
-          const hit = await (await caches.open("data")).match("questions.json");
-          if (hit) text = await hit.text();
-        } catch {}
-      }
-    } else {
-      try {
-        const hit = await (await caches.open("data")).match("questions.json");
-        if (hit) text = await hit.text();
-      } catch {}
-      if (!text && token() && navigator.onLine) {
-        try {
-          const r = await fetch(`${API_BASE}/app/questions.json`, {
-            cache: "no-store",
-            headers: { Authorization: `Bearer ${token()}`, Accept: "application/vnd.github.raw+json" },
-          });
-          if (r.ok) {
-            text = await r.text();
-            try { await (await caches.open("data")).put("questions.json", new Response(text)); } catch {}
-          }
-        } catch {}
-      }
-    }
-    if (!text) return [];
-    try {
-      const parsed = JSON.parse(text);
-      csQuestionsCache = Array.isArray(parsed.questions) ? parsed.questions : [];
-      return csQuestionsCache;
-    } catch { return []; }
-  })();
-  const res = await csQuestionsPromise;
-  csQuestionsPromise = null;
-  return res;
-}
-
-async function applyConsamaXBadges(route) {
-  if (route.root !== "consama") return;
-  const box = $("#kmain");
-  box.querySelectorAll("button.cs-xbadge").forEach((el) => el.remove());
-  const questions = await loadQuestionsForX();
-  if (routeKeyOf(curRoute) !== routeKeyOf(route) || !questions.length) return;
-
-  let logs = {};
-  try { logs = JSON.parse(localStorage.getItem("tt.logs") || "{}") || {}; } catch {}
-  const wrongByQ = new Map();
-  for (const arr of Object.values(logs)) {
-    if (!Array.isArray(arr)) continue;
-    for (const x of arr) {
-      if (x && x.m === undefined && !x.r && x.i) {
-        wrongByQ.set(x.i, (wrongByQ.get(x.i) || 0) + 1);
-      }
-    }
-  }
-
-  const stem = route.relPath.replace(/\.html$/, "");
-  const agg = new Map(); // anchor -> { totalW, items: [{ id, w }] }
-  for (const q of questions) {
-    if (!q.cs || !q.cs.startsWith(stem + "/")) continue;
-    const w = (q.init && q.init.w ? Number(q.init.w) : 0) + (wrongByQ.get(q.id) || 0);
-    if (w <= 0) continue;
-    const anchor = q.cs.slice(stem.length + 1);
-    if (!agg.has(anchor)) agg.set(anchor, { totalW: 0, items: [] });
-    const entry = agg.get(anchor);
-    entry.totalW += w;
-    entry.items.push({ id: q.id, w });
-  }
-
-  for (const [anchor, entry] of agg.entries()) {
-    const targetEl = document.getElementById(anchor);
-    if (!targetEl || !box.contains(targetEl)) continue;
-    const host = targetEl.querySelector(":scope > .item-head > .cs-head-tools")
-      || targetEl.querySelector(":scope > h2 > .cs-head-tools")
-      || targetEl.querySelector(":scope > .item-head")
-      || targetEl;
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "gen cs-xbadge";
-    b.textContent = `×${entry.totalW}`;
-    b.onclick = (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const detail = entry.items.map((x) => `${x.id}:×${x.w}`).join(" / ");
-      toast(`誤答内訳：${detail}`, 2800);
-    };
-    host.prepend(b);
   }
 }
 
@@ -945,10 +894,10 @@ function jump(anchor, smooth, again, highlight) {
   if (!again) target = anchor;
   if (!anchor) { window.scrollTo(0, 0); return; }
   let el = document.getElementById(anchor);
-  if (el && curRoute && isConsamaRoot(curRoute.root) && csStarOnly && el.closest(".cs-hidden")) {
-    csStarOnly = false;
+  if (el && curRoute && isConsamaRoot(curRoute.root) && csMinMiss > 0 && el.closest(".cs-hidden")) {
+    csMinMiss = 0;
     applyCsState();
-    toast("★のみを解除しました");
+    toast("絞り込みを解除しました");
   }
   if (el) {
     el.scrollIntoView({ block: "start", behavior: smooth ? "auto" : "auto" });
@@ -1082,7 +1031,7 @@ kmainEl.addEventListener("pointerup", (ev) => {
   if (Math.hypot(ev.clientX - px, ev.clientY - py) >= 10) return;
   const sel = window.getSelection ? window.getSelection().toString() : "";
   if (sel) return;
-  if (ev.target.closest("a, button, .cs-xbadge, .zh-bar")) return;
+  if (ev.target.closest("a, button, .zh-bar")) return;
 
   if (csMode === "red") {
     const raw = ev.target.closest(".mask, td.mask-cell");

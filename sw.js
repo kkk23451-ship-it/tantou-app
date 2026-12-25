@@ -1,7 +1,7 @@
 // アプリの枠を端末に保存し、通信なしでも開けるようにする。
 // オンライン時は新しい版を優先して取得し（1.5秒でタイムアウト）、オフライン時や低速時は保存した枠を返す。
 // GitHub への問い合わせ（問題と記録、教材）はここでは扱わない。問題を保存した "data" と教材を保存した "kyozai-data" の入れ物は消さない。
-const CACHE = "shell-v21";
+const CACHE = "shell-v22";
 const SHELL = ["./", "index.html", "app.js", "style.css", "manifest.json", "icon-180.png", "icon-512.png",
   "kyozai.html", "kyozai.js", "kyozai.css"];
 
