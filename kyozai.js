@@ -36,6 +36,70 @@ const missStore = {
 const missCountOf = (map, key) => Math.max(0, Math.floor(Number(map[key]) || 0));
 const missLevelOf = (c) => (c >= 2 ? "2" : (c === 1 ? "1" : "0"));
 
+const CS_EXAM_DATE = new Date(2027, 4, 30).getTime(); // 2027-05-30 ローカル0:00（試験日連動）
+const CS_SLEEP_MIN = 1;
+const CS_SLEEP_MAX = 3;
+const CS_DAY = 86400000;
+const CS_MIGRATE_TS_BASE = Date.UTC(2026, 11, 25, 0, 0, 0);
+const CS_DAILY_CAPS = [10, 15, 20, 30];
+const CS_VALID_KEY = /^(consama|consama_kigyo)\/[A-Za-z0-9_-]+#[A-Za-z0-9_-]+$/;
+const CS_IMP_RE = /〔([ＡＢＣABC])〕/;
+const normImp = (c) => (c === "Ａ" || c === "A" ? "A" : c === "Ｃ" || c === "C" ? "C" : c === "Ｂ" || c === "B" ? "B" : null);
+
+const csStore = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+let csDevice = csStore.get("tt.device", null);
+if (!csDevice || typeof csDevice !== "string") {
+  csDevice = "d" + Math.random().toString(36).slice(2, 10);
+  csStore.set("tt.device", csDevice);
+}
+let csLogs = (() => {
+  const v = csStore.get("kz.csLogs", {});
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+})();
+let csPending = (() => {
+  const v = csStore.get("kz.csPending", []);
+  return Array.isArray(v) ? v : [];
+})();
+let csMeta = (() => {
+  const v = csStore.get("kz.csMeta", { shas: {} });
+  return v && typeof v === "object" && v.shas && typeof v.shas === "object" ? v : { shas: {} };
+})();
+let csImpMap = (() => {
+  const v = csStore.get("kz.csImp", {});
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+})();
+let csDailyCap = (() => {
+  const n = Number(csStore.get("kz.dailyCap", 15));
+  return CS_DAILY_CAPS.includes(n) ? n : 15;
+})();
+let csHideCtx = (() => {
+  const v = csStore.get("kz.hideCtx", true);
+  return v !== false;
+})();
+
+const csLogKey = (x) => `${x.t}|${x.i}|${x.u !== undefined ? "u" + x.u : "r" + x.r}`;
+const dayStart = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const daysBetween = (a, b) => Math.round((dayStart(a) - dayStart(b)) / CS_DAY);
+function dayHash(dayMs, key) {
+  const s = `${dayMs}:${key}`;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+let lastCsTs = 0;
+(() => {
+  const arr = csLogs[csDevice];
+  const now = Date.now();
+  if (Array.isArray(arr)) {
+    for (const x of arr) if (x && typeof x.t === "number" && x.t > lastCsTs && x.t <= now + 60000) lastCsTs = x.t;
+  }
+})();
+const nextCsTs = () => { const n = Date.now(); lastCsTs = n > lastCsTs ? n : lastCsTs + 1; return lastCsTs; };
+const stemOfKey = (key) => { const s = key.indexOf("/"); const h = key.indexOf("#"); return s >= 0 && h > s ? key.slice(s + 1, h) : ""; };
+
 let curRoute = null;     // { root, relPath, anchor }
 let imgURLs = [];
 let target = "";         // 飛んだ先。図が後から読み込まれて位置がずれたら、読み手が動かすまで合わせ直す
@@ -43,21 +107,607 @@ let notionLinks = null;  // 財計用 notion_links.json
 let notionRefreshed = false;
 let csNoteLinks = {};    // root → { key: url }
 let csMode = "red";      // "off" | "red" | "all"
-let csMinMiss = 0;       // 0 = 全表示, 1 = ×1+, 2 = ×2+
+let csFilter = "all";    // "all" | "due" | "m1" | "m2"
+let csStats = new Map();
+let csDoneToday = new Set();
+let csTodayOkEntry = new Map();
+let csTodayFailEntry = new Map();
+let csTodayHardEntry = new Map();
+let csQuotaCache = {};   // root → quota state
+let csExtraCap = {};     // root → extra items added today
+let csLastDay = dayStart(Date.now());
+let csSyncing = false;
+let csSyncTimer = null;
+let csInFlightKeys = new Set();
+let csRevQueue = [];
+let csRevHistory = [];
+let csRevStats = { ok: 0, hard: 0, fail: 0, recheckDone: 0 };
+let csRevSkippedChaps = 0;
+let csRevRoot = null;
+let csRevCtxShown = false;
+let csRevStyles = [];
 let toastTimer = null;
+let csUndoFn = null;
 let hitTimer = null;
 let px = 0, py = 0, pActive = false;
 
 ["touchstart", "wheel", "keydown"].forEach((ev) => window.addEventListener(ev, () => { target = ""; }, { passive: true }));
 
+function clearToastUI() {
+  const el = $("#ktoast");
+  clearTimeout(toastTimer);
+  csUndoFn = null;
+  if (!el) return;
+  el.classList.remove("on", "has-action");
+  el.textContent = "";
+}
+function dismissUndoToast() {
+  if (!csUndoFn) return;
+  clearToastUI();
+}
 function toast(t, ms = 1800) {
   const el = $("#ktoast");
+  if (!el) return;
+  clearTimeout(toastTimer);
+  csUndoFn = null;
+  el.classList.remove("has-action");
   el.textContent = t;
   el.classList.add("on");
+  toastTimer = setTimeout(() => { el.classList.remove("on"); }, ms);
+}
+function showUndoToast(t, onUndo, ms = 5000) {
+  const el = $("#ktoast");
+  if (!el) return;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("on"), ms);
+  csUndoFn = onUndo;
+  el.textContent = "";
+  const sp = document.createElement("span");
+  sp.className = "ktoast-msg";
+  sp.textContent = t;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "ktoast-undo";
+  btn.textContent = "元に戻す";
+  btn.onclick = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const fn = csUndoFn;
+    clearToastUI();
+    if (fn) fn();
+  };
+  el.append(sp, btn);
+  el.classList.add("on", "has-action");
+  toastTimer = setTimeout(() => { clearToastUI(); }, ms);
 }
 function msg(t) { $("#kmsg").textContent = t || ""; $("#kmsg").style.display = t ? "block" : "none"; }
+
+// ---------- コンサマ自動復習（移行・統計・同期・取消） ----------
+function migrateLegacyMisses() {
+  try {
+    if (localStorage.getItem("kz.missMigrated") === "1") return;
+  } catch { return; }
+  const old = missStore.get();
+  const mine = Array.isArray(csLogs[csDevice]) ? csLogs[csDevice].slice() : [];
+  const existing = new Set(mine.map(csLogKey));
+  let added = 0;
+  for (const [mk, raw] of Object.entries(old)) {
+    if (!CS_VALID_KEY.test(mk)) continue;
+    const c = Math.min(50, Math.max(0, Math.floor(Number(raw) || 0)));
+    for (let k = 0; k < c; k++) {
+      const entry = { i: mk, t: CS_MIGRATE_TS_BASE + k, r: 0 };
+      const ek = csLogKey(entry);
+      if (existing.has(ek)) continue;
+      existing.add(ek);
+      mine.push(entry);
+      csPending.push(entry);
+      added++;
+    }
+  }
+  if (added > 0) {
+    csLogs[csDevice] = mine;
+    csStore.set("kz.csLogs", csLogs);
+    csStore.set("kz.csPending", csPending);
+  }
+  try { localStorage.setItem("kz.missMigrated", "1"); } catch {}
+}
+
+// 重要度解決の優先順位：最新HTML解析値（kz.csImp）＞ 同期ログ最新 p ＞ 既定 "B"
+function getItemImp(key, st = null) {
+  const cached = csImpMap[key];
+  if (cached === "A" || cached === "B" || cached === "C") return cached;
+  const fromLog = st && st.lastImp;
+  if (fromLog === "A" || fromLog === "B" || fromLog === "C") return fromLog;
+  return "B";
+}
+function extractItemImp(itemEl, secImp = null, chImp = null) {
+  const headTextEl = itemEl.querySelector(":scope > .item-head .item-head-text");
+  const hm = headTextEl && CS_IMP_RE.exec(headTextEl.textContent || "");
+  if (hm) return normImp(hm[1]) || "B";
+  const bm = CS_IMP_RE.exec(itemEl.textContent || "");
+  if (bm) return normImp(bm[1]) || "B";
+  return secImp || chImp || "B";
+}
+function extractDocImps(root, stem, doc) {
+  let dirty = false;
+  const h1 = doc.querySelector("h1");
+  const chM = h1 && CS_IMP_RE.exec(h1.textContent || "");
+  const chImp = chM ? normImp(chM[1]) : null;
+  const map = new Map();
+  doc.querySelectorAll(".cs-item[id]").forEach((itemEl) => {
+    const sec = itemEl.closest("section.cs-sec[id]");
+    const h2 = sec && sec.querySelector(":scope > h2");
+    const secM = h2 && CS_IMP_RE.exec(h2.textContent || "");
+    const secImp = secM ? normImp(secM[1]) : null;
+    const imp = extractItemImp(itemEl, secImp, chImp);
+    const key = `${root}/${stem}#${itemEl.id}`;
+    map.set(key, imp);
+    if (csImpMap[key] !== imp) { csImpMap[key] = imp; dirty = true; }
+  });
+  if (dirty) csStore.set("kz.csImp", csImpMap);
+  return map;
+}
+
+// 試験日連動・重要度重み付きの目標間隔（日）
+function csTargetInterval(st, imp = "B", now = Date.now()) {
+  const s = Math.max(0, (st && st.s) || 0);
+  const dExam = daysBetween(CS_EXAM_DATE, now);
+  const rem = Math.max(dExam, 14);
+  let baseIv;
+  if (s === 0) baseIv = 2;
+  else if (s === 1) baseIv = 7;
+  else if (s === 2) baseIv = Math.min(21, Math.max(Math.round(rem * 0.15), 10));
+  else if (s === 3) baseIv = Math.min(30, Math.max(Math.round(rem * 0.20), 14));
+  else baseIv = Math.min(45, Math.max(Math.round(rem * 0.25), 21));
+
+  const impIvMult = imp === "A" ? 0.85 : (imp === "C" ? 1.4 : 1.0);
+  let rawIv = Math.max(s === 0 ? 2 : 5, Math.round(baseIv * impIvMult));
+  // 直前90日〜試験当日：試験日前に連続的に収束させる上限キャップ（境界の崖を作らない）
+  if (dExam >= 0 && dExam <= 90) {
+    rawIv = Math.min(rawIv, Math.max(2, Math.min(45, Math.round(dExam * 0.6))));
+  }
+  if (st && st.lastHard) return Math.min(4, rawIv);
+  return rawIv;
+}
+
+// 自動漸減手がかり：習得フェーズ(s<2)は「赤」（部分隠し）、定着フェーズ(s>=2)は「全」（全隠し）
+const csAutoModeFor = (s) => ((s || 0) >= 2 ? "all" : "red");
+
+function buildCsStats(until = Infinity) {
+  const dedup = new Map();
+  for (const arr of Object.values(csLogs)) {
+    if (!Array.isArray(arr)) continue;
+    for (const x of arr) {
+      if (!x || typeof x.i !== "string" || typeof x.t !== "number" || x.t >= until) continue;
+      const k = csLogKey(x);
+      if (!dedup.has(k)) dedup.set(k, x);
+    }
+  }
+  // 墓石（u）自体が新しい墓石で取り消されている場合は無効化する
+  const tombstones = [];
+  for (const x of dedup.values()) if (x.u !== undefined) tombstones.push(x);
+  const tombKeys = new Set(tombstones.map((x) => `${x.i}|${x.t}`));
+  const tombCanceled = new Set();
+  for (const x of tombstones) {
+    // 同一時刻墓石の自己取消を防止する
+    if (x.u !== x.t && tombKeys.has(`${x.i}|${x.u}`)) tombCanceled.add(`${x.i}|${x.u}`);
+  }
+  const canceled = new Set();
+  for (const x of tombstones) {
+    if (!tombCanceled.has(`${x.i}|${x.t}`)) canceled.add(`${x.i}|${x.u}`);
+  }
+  const events = [];
+  for (const x of dedup.values()) {
+    if (x.u !== undefined) continue;
+    if (x.r !== 0 && x.r !== 1 && x.r !== 2) continue;
+    if (canceled.has(`${x.i}|${x.t}`)) continue;
+    events.push(x);
+  }
+  events.sort((a, b) => a.t - b.t || (a.i < b.i ? -1 : a.i > b.i ? 1 : 0));
+
+  const stMap = new Map();
+  for (const x of events) {
+    let st = stMap.get(x.i);
+    if (!st) {
+      st = {
+        n: 0, w: 0, h: 0, s: 0, l: null, last: null, lastHard: false, lastImp: null,
+        lastOkLogDay: null, lastFailLogDay: null, lastHardLogDay: null,
+        lastFailEntry: null, lastOkEntry: null, lastHardEntry: null, failEntries: [],
+      };
+      stMap.set(x.i, st);
+    }
+    if (x.p === "A" || x.p === "B" || x.p === "C") st.lastImp = x.p;
+    const logDay = dayStart(x.t);
+    if (x.r === 0) {
+      st.n++;
+      st.w++;
+      st.s = 0;
+      st.l = 0;
+      st.last = x.t;
+      st.lastHard = false;
+      st.lastFailLogDay = logDay;
+      st.lastFailEntry = x;
+      st.failEntries.push(x);
+    } else if (x.r === 2) {
+      // △ 曖昧（低自信正解）：wは厳密な×回数のまま維持し、hを加算して短縮再出題
+      st.n++;
+      st.h++;
+      st.l = 2;
+      st.lastHardEntry = x;
+      if (st.lastFailLogDay !== logDay) {
+        st.s = Math.min(st.s || 0, 1);
+        st.last = x.t;
+        st.lastHard = true;
+        st.lastHardLogDay = logDay;
+      }
+    } else {
+      const imp = getItemImp(x.i, st);
+      const prevIv = st.n > 0 ? csTargetInterval(st, imp, x.t) : 0;
+      const D = st.last == null ? 0 : Math.max(0, daysBetween(x.t, st.last));
+      const isFirst = st.n === 0;
+      const dueNow = st.last != null && D >= prevIv;
+      st.n++;
+      st.l = 1;
+      st.lastOkEntry = x;
+      if (isFirst) {
+        st.s = 1;
+        st.last = x.t;
+        st.lastHard = false;
+        st.lastOkLogDay = logDay;
+      } else if (st.lastFailLogDay !== logDay && st.lastOkLogDay !== logDay && st.lastHardLogDay !== logDay && dueNow) {
+        st.s = (st.s || 0) + 1;
+        st.last = x.t;
+        st.lastHard = false;
+        st.lastOkLogDay = logDay;
+      }
+    }
+  }
+  return { stMap, events };
+}
+
+function rebuildCsStats(now = Date.now()) {
+  const d = dayStart(now);
+  csLastDay = d;
+  const { stMap, events } = buildCsStats(Infinity);
+  csStats = stMap;
+  csDoneToday = new Set();
+  csTodayOkEntry = new Map();
+  csTodayFailEntry = new Map();
+  csTodayHardEntry = new Map();
+  for (const x of events) {
+    if (dayStart(x.t) !== d) continue;
+    csDoneToday.add(x.i);
+    if (x.r === 0) csTodayFailEntry.set(x.i, x);
+    else if (x.r === 2) csTodayHardEntry.set(x.i, x);
+    else if (x.r === 1) csTodayOkEntry.set(x.i, x);
+  }
+  csQuotaCache = {};
+}
+
+function csReachRatio(st, key = "", now = Date.now()) {
+  if (!st || !st.n || st.last == null) return 0;
+  const D = Math.max(0, daysBetween(now, st.last));
+  if (D <= 0) return 0;
+  const iv = csTargetInterval(st, getItemImp(key, st), now);
+  return D / iv;
+}
+function csPriority(st, key = "", now = Date.now()) {
+  const r = csReachRatio(st, key, now);
+  if (r < 1) return 0;
+  const rCapped = Math.min(r, 10);
+  const phaseBoost = st.s === 0 ? 1.5 : (st.lastHard ? 1.25 : 1.0);
+  const weakMult = 1 + 0.5 * ((st.w + 0.5 * (st.h || 0)) / (st.n + 2));
+  const imp = getItemImp(key, st);
+  const impMult = imp === "A" ? 1.25 : (imp === "C" ? 0.7 : 1.0);
+  return rCapped * phaseBoost * weakMult * impMult;
+}
+function csRemainDays(st, key = "", now = Date.now()) {
+  if (!st || !st.n || st.last == null) return 0;
+  const iv = csTargetInterval(st, getItemImp(key, st), now);
+  const D = Math.max(0, daysBetween(now, st.last));
+  return Math.max(1, iv - D);
+}
+
+// 交互配置ソート（同章連続を可能な限り回避して高優先度順に並べる）
+function interleaveKeys(keys, scoreMap) {
+  const byStem = new Map();
+  for (const key of keys) {
+    const stem = stemOfKey(key);
+    let arr = byStem.get(stem);
+    if (!arr) { arr = []; byStem.set(stem, arr); }
+    arr.push(key);
+  }
+  for (const arr of byStem.values()) {
+    arr.sort((a, b) => (scoreMap.get(b) || 0) - (scoreMap.get(a) || 0) || (a < b ? -1 : a > b ? 1 : 0));
+  }
+  const out = [];
+  let prevStem = null;
+  while (true) {
+    let bestStem = null;
+    let bestScore = -1;
+    let fallbackStem = null;
+    let fallbackScore = -1;
+    for (const [stem, arr] of byStem.entries()) {
+      if (!arr.length) continue;
+      const sc = scoreMap.get(arr[0]) || 0;
+      if (sc > fallbackScore || (sc === fallbackScore && (fallbackStem == null || stem < fallbackStem))) {
+        fallbackStem = stem;
+        fallbackScore = sc;
+      }
+      if (stem !== prevStem && (sc > bestScore || (sc === bestScore && (bestStem == null || stem < bestStem)))) {
+        bestStem = stem;
+        bestScore = sc;
+      }
+    }
+    const pick = bestStem !== null ? bestStem : fallbackStem;
+    if (pick === null) break;
+    out.push(byStem.get(pick).shift());
+    prevStem = pick;
+  }
+  return out;
+}
+
+function getCsQuotaState(root, now = Date.now()) {
+  const d = dayStart(now);
+  const cached = csQuotaCache[root];
+  if (cached && cached.d === d) return cached;
+  const { stMap: base } = buildCsStats(d);
+  const prefix = root + "/";
+  const activeCand = [], sleepCand = [];
+  const scoreMap = new Map();
+  for (const [key, st] of base.entries()) {
+    if (!key.startsWith(prefix)) continue;
+    const sc = csPriority(st, key, now);
+    if (sc <= 0) continue;
+    scoreMap.set(key, sc);
+    const item = { key, sc, bucket: Math.floor(sc * 4), hash: dayHash(d, key) };
+    if ((st.s || 0) >= 4) sleepCand.push(item);
+    else activeCand.push(item);
+  }
+  const cmp = (a, b) => b.bucket - a.bucket || a.hash - b.hash || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  activeCand.sort(cmp);
+  sleepCand.sort(cmp);
+
+  const cap = csDailyCap + (csExtraCap[root] || 0);
+  const allDueOrdered = activeCand.concat(sleepCand).sort(cmp).map((x) => x.key);
+  const allDueCount = allDueOrdered.length;
+  const slpGuar = sleepCand.slice(0, CS_SLEEP_MIN);
+  const slpRest = sleepCand.slice(CS_SLEEP_MIN, CS_SLEEP_MAX);
+  let slpIdx = 0, actIdx = 0;
+  const quotaList = slpGuar.map((x) => x.key);
+  while (quotaList.length < cap && actIdx < activeCand.length) quotaList.push(activeCand[actIdx++].key);
+  while (quotaList.length < cap && slpIdx < slpRest.length) quotaList.push(slpRest[slpIdx++].key);
+  const cappedList = quotaList.slice(0, cap);
+
+  const quotaSet = new Set(cappedList);
+  const remainingSet = new Set();
+  const remainingByChap = new Map();
+  for (const key of cappedList) {
+    if (csDoneToday.has(key)) continue;
+    remainingSet.add(key);
+    const stem = stemOfKey(key);
+    let info = remainingByChap.get(stem);
+    const sc = scoreMap.get(key) || 0;
+    if (!info) { info = { stem, count: 0, maxScore: sc, keys: [] }; remainingByChap.set(stem, info); }
+    info.count++;
+    if (sc > info.maxScore) info.maxScore = sc;
+    info.keys.push(key);
+  }
+  const sortedChaps = [...remainingByChap.values()].sort((a, b) => b.maxScore - a.maxScore || (a.stem < b.stem ? -1 : a.stem > b.stem ? 1 : 0));
+
+  let learnedCount = 0;
+  const learnedByChap = new Map();
+  let doneTodayCount = 0;
+  for (const [key, st] of csStats.entries()) {
+    if (!key.startsWith(prefix) || !st.n) continue;
+    learnedCount++;
+    const stem = stemOfKey(key);
+    learnedByChap.set(stem, (learnedByChap.get(stem) || 0) + 1);
+  }
+  for (const key of csDoneToday) {
+    if (key.startsWith(prefix)) doneTodayCount++;
+  }
+
+  const state = {
+    d, cap, allDueCount, allDueOrdered, scoreMap,
+    overflowCount: Math.max(0, allDueCount - cappedList.length),
+    quotaList: cappedList, quotaSet, remainingSet, remainingByChap, sortedChaps,
+    learnedCount, learnedByChap, doneTodayCount,
+  };
+  csQuotaCache[root] = state;
+  return state;
+}
+
+function saveCsState() {
+  csStore.set("kz.csLogs", csLogs);
+  csStore.set("kz.csPending", csPending);
+  csStore.set("kz.csMeta", csMeta);
+}
+function csOtherDevicesHaveKey(k) {
+  for (const [id, arr] of Object.entries(csLogs)) {
+    if (id === csDevice || !Array.isArray(arr)) continue;
+    for (const x of arr) if (x && csLogKey(x) === k) return true;
+  }
+  return false;
+}
+function canDropLocally(entry) {
+  const k = csLogKey(entry);
+  if (!csPending.some((x) => csLogKey(x) === k)) return false;
+  if (csInFlightKeys.has(k)) return false;
+  if (csOtherDevicesHaveKey(k)) return false;
+  return true;
+}
+function appendCsEntries(entries, syncDelayMs = 1500) {
+  if (!entries.length) return [];
+  const mine = Array.isArray(csLogs[csDevice]) ? csLogs[csDevice].slice() : [];
+  const added = [];
+  for (const e of entries) {
+    mine.push(e);
+    csPending.push(e);
+    added.push(e);
+  }
+  csLogs[csDevice] = mine;
+  saveCsState();
+  rebuildCsStats();
+  scheduleCsSync(syncDelayMs);
+  return added;
+}
+function undoCsEntries(entries, syncDelayMs = 1500) {
+  if (!entries.length) return { dropped: [], tombstones: [] };
+  const dropKeys = new Set();
+  const dropped = [];
+  const tombstones = [];
+  for (const entry of entries) {
+    const k = csLogKey(entry);
+    if (canDropLocally(entry)) {
+      dropKeys.add(k);
+      dropped.push(entry);
+    } else {
+      const tbTs = Math.max(nextCsTs(), entry.t + 1);
+      lastCsTs = Math.max(lastCsTs, tbTs);
+      tombstones.push({ i: entry.i, t: tbTs, u: entry.t });
+    }
+  }
+  const mine = (Array.isArray(csLogs[csDevice]) ? csLogs[csDevice] : []).filter((x) => !dropKeys.has(csLogKey(x)));
+  csPending = csPending.filter((x) => !dropKeys.has(csLogKey(x)));
+  for (const tb of tombstones) {
+    mine.push(tb);
+    csPending.push(tb);
+  }
+  csLogs[csDevice] = mine;
+  saveCsState();
+  rebuildCsStats();
+  scheduleCsSync(syncDelayMs);
+  return { dropped, tombstones };
+}
+function restoreCsUndo(res) {
+  if (res.dropped.length) appendCsEntries(res.dropped, 1500);
+  if (res.tombstones.length) undoCsEntries(res.tombstones, 1500);
+}
+
+function csSyncLabel() {
+  if (!token()) return DEV ? "ローカル" : "未設定";
+  if (csSyncing) return "同期中…";
+  if (csPending.length) return `未送信 ${csPending.length}`;
+  return navigator.onLine ? "同期済み" : "オフライン";
+}
+function updateCsSyncUI() {
+  const btn = $("#cs-sync-status");
+  if (btn) btn.textContent = csSyncLabel();
+}
+function scheduleCsSync(delayMs = 1500) {
+  clearTimeout(csSyncTimer);
+  updateCsSyncUI();
+  if (DEV || !token()) return;
+  csSyncTimer = setTimeout(() => { runCsSync(false); }, delayMs);
+}
+function b64Utf8(text) {
+  const bytes = new TextEncoder().encode(text);
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+async function ghCs(path, opts = {}) {
+  const t = token();
+  return fetch(`${API_BASE}/app/consama_logs${path}`, {
+    cache: "no-store", ...opts,
+    headers: {
+      Authorization: `Bearer ${t}`,
+      Accept: opts.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
+      ...(opts.headers || {}),
+    },
+  });
+}
+async function runCsSync(verbose = false) {
+  if (DEV || !token() || csSyncing || !navigator.onLine) {
+    updateCsSyncUI();
+    if (verbose && DEV) toast("ローカル試験モードでは同期しません");
+    else if (verbose && !token()) toast("トークン未設定のため同期できません");
+    else if (verbose && !navigator.onLine) toast("オフラインのため同期できません");
+    return;
+  }
+  csSyncing = true;
+  updateCsSyncUI();
+  let changed = false;
+  try {
+    // 1. 他端末のログ取得（ディレクトリ未作成の初回 404 は空配列扱い）
+    const lr = await ghCs("");
+    let lfiles = [];
+    if (lr.ok) {
+      const parsed = await lr.json();
+      if (Array.isArray(parsed)) lfiles = parsed;
+    } else if (lr.status !== 404) {
+      throw new Error(`一覧 ${lr.status}`);
+    }
+    for (const f of lfiles) {
+      if (!f || typeof f.name !== "string" || !f.name.endsWith(".json")) continue;
+      const id = f.name.slice(0, -5);
+      if (id === csDevice || csMeta.shas[id] === f.sha) continue;
+      const r = await ghCs(`/${f.name}`, { raw: true });
+      if (!r.ok) continue;
+      const parsed = JSON.parse(await r.text());
+      if (Array.isArray(parsed)) {
+        csLogs[id] = parsed;
+        csMeta.shas[id] = f.sha;
+        changed = true;
+      }
+    }
+    // 2. 当端末のログ送信（409/422 リトライ＋通信中追加分保全）
+    if (csPending.length) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const cur0 = await ghCs(`/${csDevice}.json`);
+        let sha, remote = [];
+        if (cur0.ok) {
+          const j = await cur0.json();
+          sha = j.sha;
+          const decoded = new TextDecoder().decode(Uint8Array.from(atob((j.content || "").replace(/\n/g, "")), (c) => c.charCodeAt(0)));
+          const parsed = JSON.parse(decoded);
+          if (Array.isArray(parsed)) remote = parsed;
+        } else if (cur0.status !== 404) {
+          throw new Error(`取得 ${cur0.status}`);
+        }
+        const seen = new Set(remote.map(csLogKey));
+        const localSnap = (Array.isArray(csLogs[csDevice]) ? csLogs[csDevice] : []).slice();
+        const merged = remote.concat(localSnap.filter((x) => !seen.has(csLogKey(x)))).sort((a, b) => a.t - b.t);
+        const sentKeys = new Set(merged.map(csLogKey));
+        csInFlightKeys = sentKeys;
+        const put = await ghCs(`/${csDevice}.json`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: `consama log ${csDevice}`, content: b64Utf8(JSON.stringify(merged)), ...(sha ? { sha } : {}) }),
+        });
+        if (put.ok) {
+          const pj = await put.json().catch(() => null);
+          if (pj && pj.content && pj.content.sha) csMeta.shas[csDevice] = pj.content.sha;
+          const addedLocal = (Array.isArray(csLogs[csDevice]) ? csLogs[csDevice] : []).filter((x) => !sentKeys.has(csLogKey(x)));
+          csLogs[csDevice] = merged.concat(addedLocal).sort((a, b) => a.t - b.t);
+          csPending = csPending.filter((x) => !sentKeys.has(csLogKey(x)));
+          changed = true;
+          if (csPending.length) scheduleCsSync(1500);
+          break;
+        }
+        if (put.status !== 409 && put.status !== 422) throw new Error(`送信 ${put.status}`);
+      }
+    }
+    saveCsState();
+    if (changed) {
+      rebuildCsStats();
+      if (curRoute && isConsamaRoot(curRoute.root)) {
+        if (curRoute.relPath === "index.html") renderConsamaIndex($("#kmain"), curRoute);
+        else if (curRoute.relPath !== "__review__") applyCsState();
+      }
+    }
+    if (verbose) toast("同期しました");
+  } catch (e) {
+    if (verbose) toast(`同期できませんでした（${e.message}）`, 2600);
+  } finally {
+    csInFlightKeys = new Set();
+    csSyncing = false;
+    updateCsSyncUI();
+  }
+}
+
+migrateLegacyMisses();
+rebuildCsStats();
 
 // ---------- パス・キャッシュ名前空間 ----------
 const netPathOf = (root, relPath) => `${root}/${relPath}`;
@@ -160,6 +810,7 @@ function parseHash() {
     const csHome = { root, relPath: "index.html", anchor: "" };
     if (parts.length === 1) return csHome;
     if (parts.length === 2) {
+      if (parts[1] === "review") return { root, relPath: "__review__", anchor: "" };
       return NAME.test(parts[1]) ? { root, relPath: `${parts[1]}.html`, anchor: "" } : csHome;
     }
     if (parts.length === 3 && NAME.test(parts[1]) && NAME.test(parts[2])) {
@@ -184,6 +835,7 @@ function routeOf(route) {
     return f === "index" ? "" : (route.anchor ? `${f}/${route.anchor}` : f);
   }
   if (f === "index") return route.root;
+  if (route.relPath === "__review__") return `${route.root}/review`;
   return route.anchor ? `${route.root}/${f}/${route.anchor}` : `${route.root}/${f}`;
 }
 function linkTo(route, anchor = "") {
@@ -295,7 +947,8 @@ async function show() {
   ensureChrome();
   const route = parseHash();
   const isCs = isConsamaRoot(route.root);
-  const isCsChapter = isCs && route.relPath !== "index.html";
+  const isCsReview = isCs && route.relPath === "__review__";
+  const isCsChapter = isCs && route.relPath !== "index.html" && !isCsReview;
 
   // 短答アプリからの逆引き着地時：即座に読める状態へ強制解除
   let fromQuizJump = false;
@@ -303,15 +956,35 @@ async function show() {
     try {
       if (sessionStorage.getItem("tt.csJump") === "1") {
         sessionStorage.removeItem("tt.csJump");
+        sessionStorage.removeItem("kz.startDue");
         csMode = "off";
-        csMinMiss = 0;
+        csFilter = "all";
         fromQuizJump = true;
+      } else if (sessionStorage.getItem("kz.startDue") === "1") {
+        sessionStorage.removeItem("kz.startDue");
+        csMode = "red";
+        csFilter = "due";
+      } else if (routeKeyOf(route) !== routeKeyOf(curRoute)) {
+        csFilter = "all";
       }
     } catch {}
   }
 
+  // 日付またぎ検知でキャッシュ更新
+  if (dayStart(Date.now()) !== csLastDay) rebuildCsStats();
+
   msg("");
   await ensureStyle(route.root);
+
+  if (isCsReview) {
+    curRoute = route;
+    $("#ktoc").style.visibility = "hidden";
+    const subj = route.root === "consama_kigyo" ? "企業法" : "財理";
+    $("#ktitle").textContent = `今日の復習（${subj}）`;
+    document.title = `今日の復習（${subj}）`;
+    await startConsamaReview(route);
+    return;
+  }
 
   if (routeKeyOf(route) !== routeKeyOf(curRoute)) {
     $("#kmain").innerHTML = '<p class="kmute">読み込み中…</p>';
@@ -421,7 +1094,11 @@ function render(text, route) {
   // コンサマ目次ページ or 財計
   if (csbarEl) csbarEl.classList.remove("on");
   box.removeAttribute("data-cs-mode");
-  box.removeAttribute("data-cs-min-miss");
+  box.removeAttribute("data-cs-filter");
+  if (isCs && route.relPath === "index.html") {
+    renderConsamaIndex(box, route);
+    return;
+  }
   if (!isZaikei) return;
 
   // ---------- 以下、既存財計の描画処理（100%非破壊維持） ----------
@@ -449,10 +1126,692 @@ function render(text, route) {
   if (notionLinks) injectNotionLinks(box, route.relPath);
 }
 
-// ---------- コンサマ章描画（赤シート・間違い回数・図ズーム・見出しボタン） ----------
+// ---------- コンサマ目次ページ（今日の復習パネル・章バッジ） ----------
+function readIndexChapLabels(box) {
+  const labels = new Map();
+  box.querySelectorAll("ul.idx li a").forEach((a) => {
+    const href = a.getAttribute("href") || "";
+    const m = /^([A-Za-z0-9_-]+)\.html/.exec(href);
+    if (m) labels.set(m[1], (a.textContent || "").trim());
+  });
+  return labels;
+}
+function renderConsamaIndex(box, route) {
+  if (!box) return;
+  const root = route.root;
+  const quota = getCsQuotaState(root);
+  const labels = readIndexChapLabels(box);
+
+  box.querySelectorAll(".cs-review-panel, .cs-idx-badges").forEach((el) => el.remove());
+
+  const panel = document.createElement("section");
+  panel.className = "cs-review-panel gen";
+  panel.setAttribute("aria-label", "今日の復習");
+
+  const head = document.createElement("div");
+  head.className = "cs-rp-head";
+  const title = document.createElement("span");
+  title.className = "cs-rp-title";
+  title.textContent = "🎯 今日の復習";
+
+  const controls = document.createElement("span");
+  controls.className = "cs-rp-controls";
+  const syncBtn = document.createElement("button");
+  syncBtn.id = "cs-sync-status";
+  syncBtn.className = "cs-rp-sync";
+  syncBtn.type = "button";
+  syncBtn.textContent = csSyncLabel();
+  syncBtn.onclick = () => runCsSync(true);
+
+  const capSel = document.createElement("select");
+  capSel.id = "cs-daily-cap";
+  capSel.className = "cs-rp-cap";
+  capSel.setAttribute("aria-label", "1日の復習上限");
+  CS_DAILY_CAPS.forEach((n) => {
+    const opt = document.createElement("option");
+    opt.value = String(n);
+    opt.textContent = `${n}論点/日`;
+    if (n === csDailyCap) opt.selected = true;
+    capSel.appendChild(opt);
+  });
+  capSel.onchange = () => {
+    const val = Number(capSel.value);
+    if (!CS_DAILY_CAPS.includes(val)) return;
+    csDailyCap = val;
+    csStore.set("kz.dailyCap", csDailyCap);
+    csExtraCap[root] = 0;
+    csQuotaCache = {};
+    renderConsamaIndex(box, route);
+  };
+
+  controls.append(syncBtn, capSel);
+  head.append(title, controls);
+  panel.appendChild(head);
+
+  if (quota.learnedCount === 0) {
+    const p = document.createElement("p");
+    p.className = "cs-rp-empty";
+    p.textContent = "まだ復習登録された論点はありません。下の目次から学習済みの章を開き、節末の「この節を完了」または各論点の「×」を押すと自動で復習スケジュールへ乗ります。";
+    panel.appendChild(p);
+  } else if (quota.remainingSet.size > 0) {
+    const sum = document.createElement("p");
+    sum.className = "cs-rp-sum";
+    sum.textContent = `残り ${quota.remainingSet.size} / ${quota.quotaList.length} 論点` + (quota.overflowCount > 0 ? `（ほか期限到来 +${quota.overflowCount}）` : "");
+    panel.appendChild(sum);
+
+    const first = quota.sortedChaps[0];
+    if (first) {
+      const startBtn = document.createElement("button");
+      startBtn.type = "button";
+      startBtn.className = "cs-rp-start";
+      startBtn.textContent = `▶ 今日の復習を始める（交互出題・残り${quota.remainingSet.size}）`;
+      startBtn.onclick = () => {
+        location.hash = `${root}/review`;
+      };
+      panel.appendChild(startBtn);
+    }
+
+    const list = document.createElement("ul");
+    list.className = "cs-rp-list";
+    quota.sortedChaps.forEach((ch) => {
+      const li = document.createElement("li");
+      const a = document.createElement("button");
+      a.type = "button";
+      a.className = "cs-rp-chap";
+      const name = document.createElement("span");
+      name.className = "cs-rp-chap-name";
+      name.textContent = labels.get(ch.stem) || ch.stem;
+      const cnt = document.createElement("span");
+      cnt.className = "cs-rp-chap-cnt";
+      cnt.textContent = `今日 ${ch.count}`;
+      a.append(name, cnt);
+      a.onclick = () => {
+        try { sessionStorage.setItem("kz.startDue", "1"); } catch {}
+        location.hash = `${root}/${ch.stem}`;
+      };
+      li.appendChild(a);
+      list.appendChild(li);
+    });
+    panel.appendChild(list);
+  } else {
+    const done = document.createElement("p");
+    done.className = "cs-rp-done";
+    done.textContent = `🎉 今日の復習は完了しました（本日処理 ${quota.doneTodayCount} 論点）`;
+    panel.appendChild(done);
+    if (quota.overflowCount > 0) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "cs-rp-more";
+      moreBtn.textContent = `さらに10論点続ける（ほか期限到来 +${quota.overflowCount}）`;
+      moreBtn.onclick = () => {
+        csExtraCap[root] = (csExtraCap[root] || 0) + 10;
+        csQuotaCache = {};
+        renderConsamaIndex(box, route);
+      };
+      panel.appendChild(moreBtn);
+    }
+  }
+
+  const nav = box.querySelector("nav.cs-root-nav");
+  if (nav) nav.after(panel);
+  else {
+    const h1 = box.querySelector("h1");
+    if (h1) h1.after(panel);
+    else box.prepend(panel);
+  }
+
+  // 各章行へバッジ追加
+  box.querySelectorAll("ul.idx li").forEach((li) => {
+    const a = li.querySelector("a");
+    if (!a) return;
+    const m = /^([A-Za-z0-9_-]+)\.html/.exec(a.getAttribute("href") || "");
+    if (!m) return;
+    const stem = m[1];
+    const dueInfo = quota.remainingByChap.get(stem);
+    const dueCnt = dueInfo ? dueInfo.count : 0;
+    const learnedCnt = quota.learnedByChap.get(stem) || 0;
+    if (!dueCnt && !learnedCnt) return;
+    const wrap = document.createElement("span");
+    wrap.className = "cs-idx-badges gen";
+    if (dueCnt > 0) {
+      const b = document.createElement("span");
+      b.className = "cs-idx-due";
+      b.textContent = `今日 ${dueCnt}`;
+      wrap.appendChild(b);
+    }
+    if (learnedCnt > 0) {
+      const b = document.createElement("span");
+      b.className = "cs-idx-learned";
+      b.textContent = `済 ${learnedCnt}`;
+      wrap.appendChild(b);
+    }
+    const cntEl = li.querySelector(".cnt");
+    if (cntEl) cntEl.before(wrap);
+    else li.appendChild(wrap);
+  });
+}
+
+// ---------- 交互出題・自動漸減・同セッション再確認（#consama/review） ----------
+const recheckKeyOf = (root) => `kz.recheck.${root}`;
+function loadRecheckPending(root) {
+  try {
+    const raw = sessionStorage.getItem(recheckKeyOf(root));
+    if (!raw) return [];
+    const obj = JSON.parse(raw);
+    if (!obj || obj.d !== dayStart(Date.now()) || !Array.isArray(obj.keys)) return [];
+    return obj.keys.filter((k) => typeof k === "string" && k.startsWith(root + "/"));
+  } catch { return []; }
+}
+function saveRecheckPending(root, keys) {
+  try {
+    const uniq = [...new Set(keys)];
+    sessionStorage.setItem(recheckKeyOf(root), JSON.stringify({ d: dayStart(Date.now()), keys: uniq }));
+  } catch {}
+}
+function addRecheckPending(root, key) {
+  const cur = loadRecheckPending(root);
+  if (!cur.includes(key)) { cur.push(key); saveRecheckPending(root, cur); }
+}
+function removeRecheckPending(root, key) {
+  saveRecheckPending(root, loadRecheckPending(root).filter((k) => k !== key));
+}
+function hashCssText(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36);
+}
+function addAllBlkClasses(item) {
+  item.querySelectorAll("p, li, .kakomi, tbody tr, figure.zh").forEach((el) => {
+    if (el.closest(".item-head") || el.closest(".cs-gap-basis")) return;
+    if (el.tagName === "P" && el.closest(".kakomi, li, td, th, figure.zh")) return;
+    if (el.tagName === "LI" && el.closest("figure.zh")) return;
+    el.classList.add("cs-all-blk");
+  });
+}
+
+async function startConsamaReview(route) {
+  const box = $("#kmain");
+  box.innerHTML = '<p class="kmute">今日の復習キューを読み込み中…</p>';
+  const root = route.root;
+  csRevRoot = root;
+  csRevQueue = [];
+  csRevHistory = [];
+  csRevStats = { ok: 0, hard: 0, fail: 0, recheckDone: 0 };
+  csRevSkippedChaps = 0;
+  csRevStyles = [];
+
+  if (!csNoteLinks[root]) {
+    try {
+      const nlText = await getText(root, "note_links.json", "application/json; charset=utf-8");
+      const parsed = JSON.parse(nlText);
+      csNoteLinks[root] = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch { csNoteLinks[root] = {}; }
+  }
+
+  const quota = getCsQuotaState(root);
+  const recheckSaved = loadRecheckPending(root);
+  const targetKeys = [...quota.remainingSet];
+  const recheckOnlyKeys = recheckSaved.filter((k) => !quota.remainingSet.has(k));
+  const allNeededKeys = targetKeys.concat(recheckOnlyKeys);
+
+  if (!allNeededKeys.length) {
+    renderReviewComplete(box, route);
+    return;
+  }
+
+  const stems = [...new Set(allNeededKeys.map(stemOfKey).filter(Boolean))];
+  const chapDocs = new Map();
+  const failedStems = new Set();
+  await Promise.allSettled(stems.map(async (stem) => {
+    try {
+      const html = await getText(root, `${stem}.html`);
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      extractDocImps(root, stem, doc);
+      chapDocs.set(stem, doc);
+    } catch {
+      failedStems.add(stem);
+    }
+  }));
+  csRevSkippedChaps = failedStems.size;
+
+  // 未取得章があった場合、キャッシュ済みの次順位期限到来分で不足枠を補充
+  const loadedTargetKeys = targetKeys.filter((k) => chapDocs.has(stemOfKey(k)));
+  if (failedStems.size > 0 && loadedTargetKeys.length < targetKeys.length) {
+    const used = new Set(loadedTargetKeys);
+    for (const cand of quota.allDueOrdered) {
+      if (loadedTargetKeys.length >= quota.cap) break;
+      if (used.has(cand) || csDoneToday.has(cand)) continue;
+      const st = stemOfKey(cand);
+      if (failedStems.has(st)) continue;
+      if (!chapDocs.has(st)) {
+        const hit = await fromCache(cacheKeyOf(root, `${st}.html`));
+        if (!hit) continue;
+        try {
+          const doc = new DOMParser().parseFromString(await hit.text(), "text/html");
+          extractDocImps(root, st, doc);
+          chapDocs.set(st, doc);
+        } catch { continue; }
+      }
+      loadedTargetKeys.push(cand);
+      used.add(cand);
+    }
+  }
+
+  // スタイル重複排除収集（ハッシュ単位）
+  const seenStyleHash = new Set();
+  for (const doc of chapDocs.values()) {
+    doc.querySelectorAll("style").forEach((stEl) => {
+      const css = (stEl.textContent || "").trim();
+      if (!css) return;
+      const h = hashCssText(css);
+      if (!seenStyleHash.has(h)) { seenStyleHash.add(h); csRevStyles.push(css); }
+    });
+  }
+
+  const ordered = interleaveKeys(loadedTargetKeys, quota.scoreMap);
+  const buildQueueItem = (key, isRecheck) => {
+    const stem = stemOfKey(key);
+    const hashPos = key.indexOf("#");
+    const itemId = hashPos >= 0 ? key.slice(hashPos + 1) : "";
+    const doc = chapDocs.get(stem);
+    if (!doc || !itemId) return null;
+    const rawEl = doc.getElementById(itemId);
+    if (!rawEl) return null;
+    const clone = rawEl.cloneNode(true);
+    const sec = rawEl.closest("section.cs-sec[id]");
+    const secId = sec ? sec.id : "";
+    const h2 = sec && sec.querySelector(":scope > h2");
+    const secTitleEl = h2 && h2.querySelector(".sec-title-text");
+    const secBadgeEl = h2 && h2.querySelector(".sec-badge");
+    const secTitle = h2 ? `${secBadgeEl ? secBadgeEl.textContent + " " : ""}${secTitleEl ? secTitleEl.textContent : h2.textContent}`.trim() : "";
+    const h1 = doc.querySelector("h1");
+    const chapTitle = h1 ? (h1.textContent || "").trim() : stem;
+    const st = csStats.get(key);
+    const imp = getItemImp(key, st);
+    return {
+      key, root, stem, itemId, secId, chapTitle, secTitle, imp,
+      s: st ? (st.s || 0) : 0,
+      w: st ? (st.w || 0) : 0,
+      h: st ? (st.h || 0) : 0,
+      clone,
+      isRecheck: !!isRecheck,
+      requeuedOnce: !!isRecheck,
+    };
+  };
+
+  csRevQueue = ordered.map((k) => buildQueueItem(k, false)).filter(Boolean);
+  for (const k of recheckOnlyKeys) {
+    if (chapDocs.has(stemOfKey(k))) {
+      const qi = buildQueueItem(k, true);
+      if (qi) csRevQueue.push(qi);
+    }
+  }
+
+  if (!csRevQueue.length) {
+    renderReviewComplete(box, route);
+    return;
+  }
+  renderReviewCard(box, route);
+}
+
+function renderReviewComplete(box, route) {
+  if (csbarEl) csbarEl.classList.remove("on");
+  box.removeAttribute("data-cs-mode");
+  box.removeAttribute("data-cs-filter");
+  box.textContent = "";
+  const quota = getCsQuotaState(route.root);
+  const doneCard = document.createElement("div");
+  doneCard.className = "cs-rev-done gen";
+  const h = document.createElement("h2");
+  h.textContent = "🎉 今日の復習完了！";
+  const p = document.createElement("p");
+  const total = csRevStats.ok + csRevStats.hard + csRevStats.fail;
+  p.textContent = total > 0
+    ? `処理 ${total} 論点（○ ${csRevStats.ok} / △ ${csRevStats.hard} / × ${csRevStats.fail}${csRevStats.recheckDone ? `・再確認 ${csRevStats.recheckDone}` : ""}）`
+    : `本日処理済み ${quota.doneTodayCount} 論点`;
+  doneCard.append(h, p);
+
+  if (csRevSkippedChaps > 0) {
+    const warn = document.createElement("p");
+    warn.className = "cs-rev-warn";
+    warn.textContent = `※オフライン未取得の ${csRevSkippedChaps} 章はスキップしました。オンライン時に再開できます。`;
+    doneCard.appendChild(warn);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "cs-rev-done-actions";
+  if (quota.overflowCount > 0) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "cs-rp-start";
+    more.textContent = `さらに10論点続ける（ほか期限到来 +${quota.overflowCount}）`;
+    more.onclick = () => {
+      csExtraCap[route.root] = (csExtraCap[route.root] || 0) + 10;
+      csQuotaCache = {};
+      startConsamaReview(route);
+    };
+    actions.appendChild(more);
+  }
+  const home = document.createElement("button");
+  home.type = "button";
+  home.className = "cs-rp-more";
+  home.textContent = "目次へ戻る";
+  home.onclick = () => { location.hash = route.root; };
+  actions.appendChild(home);
+  if (csRevHistory.length > 0) {
+    const undoLast = document.createElement("button");
+    undoLast.type = "button";
+    undoLast.className = "cs-rev-undo";
+    undoLast.textContent = "↩ 最後の評価を戻す";
+    undoLast.onclick = () => handleReviewUndo(box, route);
+    actions.appendChild(undoLast);
+  }
+  doneCard.appendChild(actions);
+  box.appendChild(doneCard);
+}
+
+function renderReviewCard(box, route) {
+  if (!csRevQueue.length) {
+    renderReviewComplete(box, route);
+    return;
+  }
+  const item = csRevQueue[0];
+  csRevCtxShown = !csHideCtx;
+  csMode = csAutoModeFor(item.s);
+
+  box.textContent = "";
+  box.dataset.csMode = csMode;
+  box.dataset.csFilter = "review";
+
+  // 必要な図用 <style> を #kmain 内のみへ注入（画面遷移で自動破棄・他画面非汚染）
+  csRevStyles.forEach((css) => {
+    const stEl = document.createElement("style");
+    stEl.className = "gen cs-rev-style";
+    stEl.textContent = css;
+    box.appendChild(stEl);
+  });
+
+  if (csRevSkippedChaps > 0) {
+    const banner = document.createElement("div");
+    banner.className = "cs-rev-offline gen";
+    banner.textContent = `オフライン未取得の ${csRevSkippedChaps} 章をスキップし、取得済み章から出題しています`;
+    box.appendChild(banner);
+  }
+
+  // 進捗・メタ情報バー
+  const top = document.createElement("div");
+  top.className = "cs-rev-top gen";
+  const prog = document.createElement("span");
+  prog.className = "cs-rev-prog";
+  const recheckCount = csRevQueue.filter((q) => q.isRecheck).length;
+  prog.textContent = `残り ${csRevQueue.length} 論点` + (recheckCount ? `（再確認 ${recheckCount}）` : "");
+  const chips = document.createElement("span");
+  chips.className = "cs-rev-chips";
+  if (item.isRecheck) {
+    const rc = document.createElement("span");
+    rc.className = "cs-rev-chip cs-chip-recheck";
+    rc.textContent = "🔁 再確認";
+    chips.appendChild(rc);
+  }
+  const ic = document.createElement("span");
+  ic.className = `cs-rev-chip cs-chip-imp-${item.imp}`;
+  ic.textContent = `〔${item.imp}〕`;
+  const pc = document.createElement("span");
+  pc.className = "cs-rev-chip";
+  pc.textContent = item.s >= 2 ? `定着 s=${item.s}` : `習得 s=${item.s}`;
+  chips.append(ic, pc);
+  if (item.w > 0) {
+    const wc = document.createElement("span");
+    wc.className = "cs-rev-chip cs-chip-miss";
+    wc.textContent = `×${item.w}`;
+    chips.appendChild(wc);
+  }
+  top.append(prog, chips);
+  box.appendChild(top);
+
+  // 章・節コンテキスト（既定で隠す：Delayed Cue-Only JOL）
+  const ctxWrap = document.createElement("div");
+  ctxWrap.className = "cs-rev-ctx gen";
+  const renderCtx = () => {
+    ctxWrap.textContent = "";
+    if (!csRevCtxShown) {
+      const hideBtn = document.createElement("button");
+      hideBtn.type = "button";
+      hideBtn.className = "cs-rev-ctx-hide";
+      hideBtn.textContent = "章・節を隠しています（タップで表示）";
+      hideBtn.onclick = () => { csRevCtxShown = true; renderCtx(); };
+      ctxWrap.appendChild(hideBtn);
+      return;
+    }
+    const line = document.createElement("div");
+    line.className = "cs-rev-ctx-text";
+    line.textContent = item.secTitle ? `${item.chapTitle} / ${item.secTitle}` : item.chapTitle;
+    const links = document.createElement("div");
+    links.className = "cs-rev-ctx-links";
+    const chBtn = document.createElement("button");
+    chBtn.type = "button";
+    chBtn.className = "cs-rev-link";
+    chBtn.textContent = "📖 章で周辺確認";
+    chBtn.onclick = () => {
+      try { sessionStorage.setItem("tt.csJump", "1"); } catch {}
+      location.hash = `${item.root}/${item.stem}/${item.itemId}`;
+    };
+    links.appendChild(chBtn);
+    const nMap = csNoteLinks[item.root];
+    const nUrl = nMap && safeNotionUrl((item.secId && nMap[`${item.stem}/${item.secId}`]) || nMap[item.stem]);
+    if (nUrl) {
+      const na = document.createElement("a");
+      na.className = "cs-rev-link";
+      na.href = nUrl;
+      na.target = "_blank";
+      na.rel = "noopener noreferrer";
+      na.textContent = "📝 ノート";
+      links.appendChild(na);
+    }
+    ctxWrap.append(line, links);
+  };
+  renderCtx();
+  box.appendChild(ctxWrap);
+
+  // 本文カード
+  const card = document.createElement("div");
+  card.className = "cs-rev-card";
+  const bodyNode = document.importNode(item.clone, true);
+  bodyNode.removeAttribute("id");
+  addAllBlkClasses(bodyNode);
+  card.appendChild(bodyNode);
+  card.querySelectorAll("figure.zh").forEach((fig) => {
+    if (!fig.querySelector(".wide")) return;
+    const bar = document.createElement("div");
+    bar.className = "zh-bar gen";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "zh-zoom-btn";
+    btn.textContent = "原寸で拡大";
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const free = fig.classList.toggle("zoom-free");
+      btn.textContent = free ? "画面幅に縮小" : "原寸で拡大";
+    };
+    bar.appendChild(btn);
+    fig.before(bar);
+  });
+  box.appendChild(card);
+
+  // 評価アクション群
+  const actions = document.createElement("div");
+  actions.className = "cs-rev-actions gen";
+  if (item.isRecheck) {
+    const row = document.createElement("div");
+    row.className = "cs-rev-btns cs-rev-btns-2";
+    const failBtn = document.createElement("button");
+    failBtn.type = "button";
+    failBtn.className = "cs-ev-btn cs-ev-fail";
+    failBtn.textContent = "× まだ曖昧";
+    const subF = document.createElement("small"); subF.textContent = "2日後へ（終了）"; failBtn.appendChild(subF);
+    failBtn.onclick = () => handleReviewRecheck(box, route, item, false);
+
+    const okBtn = document.createElement("button");
+    okBtn.type = "button";
+    okBtn.className = "cs-ev-btn cs-ev-ok";
+    okBtn.textContent = "✓ 思い出せた";
+    const subO = document.createElement("small"); subO.textContent = "2日後復帰で完了"; okBtn.appendChild(subO);
+    okBtn.onclick = () => handleReviewRecheck(box, route, item, true);
+    row.append(failBtn, okBtn);
+    actions.appendChild(row);
+  } else {
+    const row = document.createElement("div");
+    row.className = "cs-rev-btns cs-rev-btns-3";
+    const bFail = document.createElement("button");
+    bFail.type = "button";
+    bFail.className = "cs-ev-btn cs-ev-fail";
+    bFail.textContent = "× できず";
+    const sF = document.createElement("small"); sF.textContent = "2日後+再確認"; bFail.appendChild(sF);
+    bFail.onclick = () => handleReviewEval(box, route, item, 0);
+
+    const bHard = document.createElement("button");
+    bHard.type = "button";
+    bHard.className = "cs-ev-btn cs-ev-hard";
+    bHard.textContent = "△ 曖昧";
+    const sH = document.createElement("small"); sH.textContent = "4日後"; bHard.appendChild(sH);
+    bHard.onclick = () => handleReviewEval(box, route, item, 2);
+
+    const bOk = document.createElement("button");
+    bOk.type = "button";
+    bOk.className = "cs-ev-btn cs-ev-ok";
+    bOk.textContent = "○ 完璧";
+    const nextIv = csTargetInterval({ s: item.s + 1, lastHard: false }, item.imp, Date.now());
+    const sO = document.createElement("small"); sO.textContent = `${nextIv}日後`; bOk.appendChild(sO);
+    bOk.onclick = () => handleReviewEval(box, route, item, 1);
+    row.append(bFail, bHard, bOk);
+    actions.appendChild(row);
+  }
+
+  const subRow = document.createElement("div");
+  subRow.className = "cs-rev-subrow";
+  const undoBtn = document.createElement("button");
+  undoBtn.type = "button";
+  undoBtn.className = "cs-rev-undo";
+  undoBtn.textContent = "↩ 1つ戻す";
+  undoBtn.disabled = csRevHistory.length === 0;
+  undoBtn.onclick = () => handleReviewUndo(box, route);
+  const hint = document.createElement("span");
+  hint.className = "cs-rev-modehint";
+  hint.textContent = item.s >= 2 ? "定着期：全隠し自動" : "習得期：赤シート自動";
+  subRow.append(undoBtn, hint);
+  actions.appendChild(subRow);
+  box.appendChild(actions);
+
+  if (csbarEl) csbarEl.classList.add("on");
+  syncReviewCsbar(box);
+  window.scrollTo(0, 0);
+}
+
+function handleReviewEval(box, route, item, r) {
+  csRevQueue.shift();
+  const entry = { i: item.key, t: nextCsTs(), r, p: item.imp };
+  appendCsEntries([entry], 1500);
+  let recheckKey = null;
+  if (r === 0) {
+    csRevStats.fail++;
+    if (!item.requeuedOnce) {
+      const recheckItem = { ...item, isRecheck: true, requeuedOnce: true };
+      const insertAt = Math.min(csRevQueue.length, 3);
+      csRevQueue.splice(insertAt, 0, recheckItem);
+      recheckKey = item.key;
+      addRecheckPending(item.root, item.key);
+    }
+  } else if (r === 2) {
+    csRevStats.hard++;
+  } else {
+    csRevStats.ok++;
+  }
+  csRevHistory.push({ type: "eval", item, entry, r, recheckKey });
+  renderReviewCard(box, route);
+}
+
+function handleReviewRecheck(box, route, item, remembered) {
+  csRevQueue.shift();
+  removeRecheckPending(item.root, item.key);
+  csRevStats.recheckDone++;
+  csRevHistory.push({ type: "recheck", item, remembered });
+  renderReviewCard(box, route);
+}
+
+function handleReviewUndo(box, route) {
+  const act = csRevHistory.pop();
+  if (!act) return;
+  if (act.type === "eval") {
+    undoCsEntries([act.entry], 1500);
+    if (act.r === 0) csRevStats.fail = Math.max(0, csRevStats.fail - 1);
+    else if (act.r === 2) csRevStats.hard = Math.max(0, csRevStats.hard - 1);
+    else csRevStats.ok = Math.max(0, csRevStats.ok - 1);
+    if (act.recheckKey) {
+      const idx = csRevQueue.findIndex((q) => q.isRecheck && q.key === act.recheckKey);
+      if (idx >= 0) csRevQueue.splice(idx, 1);
+      removeRecheckPending(act.item.root, act.recheckKey);
+    }
+    csRevQueue.unshift(act.item);
+  } else if (act.type === "recheck") {
+    // ログには一切触れず、再確認カードのみ先頭へ戻す
+    csRevStats.recheckDone = Math.max(0, csRevStats.recheckDone - 1);
+    addRecheckPending(act.item.root, act.item.key);
+    csRevQueue.unshift(act.item);
+  }
+  renderReviewCard(box, route);
+  toast("1つ前に戻しました", 1400);
+}
+
+function syncReviewCsbar(box) {
+  if (!csbarEl) return;
+  box.dataset.csMode = csMode;
+  csbarEl.querySelectorAll(".cs-seg button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.mode === csMode);
+  });
+  const allBtn = $("#cs-all-toggle");
+  if (allBtn) {
+    allBtn.disabled = csMode === "off";
+    allBtn.style.opacity = csMode === "off" ? ".4" : "1";
+    const targets = getModeTargets(box);
+    const anyClosed = targets.some((el) => !el.classList.contains("is-open"));
+    allBtn.textContent = anyClosed ? "全開" : "全閉";
+  }
+  const missBtn = $("#cs-miss-filter");
+  if (missBtn) {
+    missBtn.classList.remove("on", "on-lv2");
+    missBtn.classList.toggle("on-due", csHideCtx);
+    missBtn.textContent = csHideCtx ? "章名隠ON" : "章名表示";
+  }
+}
+
+// ---------- コンサマ章描画（赤シート・SRS・間違い回数・一括完了・図ズーム） ----------
 const missKeyOf = (route, itemId) => `${route.root}/${route.relPath.replace(/\.html$/, "")}#${itemId}`;
 
+function isEligibleForBulkOk(mk, now = Date.now(), imp = null) {
+  const rank = imp || getItemImp(mk, csStats.get(mk));
+  if (rank === "C") return false;
+  if (csDoneToday.has(mk)) return false;
+  const st = csStats.get(mk);
+  if (!st || !st.n) return true;
+  return csReachRatio(st, mk, now) >= 1;
+}
+function runBulkOk(keys) {
+  if (!keys.length) return;
+  const entries = keys.map((i) => ({ i, t: nextCsTs(), r: 1, p: getItemImp(i, csStats.get(i)) }));
+  const batch = appendCsEntries(entries, 5500);
+  applyCsState();
+  showUndoToast(`${batch.length}論点を○で記録しました`, () => {
+    undoCsEntries(batch, 1500);
+    applyCsState();
+    toast("一括記録を取り消しました", 1500);
+  }, 5000);
+}
+
 function renderConsamaChapter(box, route) {
+  const stem = route.relPath.replace(/\.html$/, "");
+  extractDocImps(route.root, stem, box);
+
   // 1. 節見出し（h2）へ 🔗 コピーボタン（ノートボタンは injectConsamaNoteLinks で差し込む）
   box.querySelectorAll("section.cs-sec[id] > h2").forEach((h2) => {
     const secId = h2.closest("section.cs-sec").id;
@@ -462,9 +1821,11 @@ function renderConsamaChapter(box, route) {
     h2.appendChild(tools);
   });
 
-  // 2. 論点（.cs-item[id]、補完枠 aside.cs-gap.cs-item 含む）へ − / × N ボタン
+  // 2. 論点（.cs-item[id]、補完枠 aside.cs-gap.cs-item 含む）へ SRS ○/状態ピル・− / × N ボタン
   box.querySelectorAll(".cs-item[id]").forEach((item) => {
     const mk = missKeyOf(route, item.id);
+    const imp = getItemImp(mk);
+    item.dataset.imp = imp;
     let head = item.querySelector(":scope > .item-head");
     if (!head) {
       head = document.createElement("div");
@@ -477,21 +1838,62 @@ function renderConsamaChapter(box, route) {
     const tools = document.createElement("span");
     tools.className = "cs-head-tools gen";
 
+    const srsBtn = document.createElement("button");
+    srsBtn.type = "button";
+    srsBtn.className = "srs-btn gen";
+    srsBtn.dataset.mk = mk;
+    srsBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (csTodayFailEntry.has(mk)) {
+        toast("本日は × 記録済みです（取り消す場合は −）", 1800);
+        return;
+      }
+      const hardToday = csTodayHardEntry.get(mk);
+      if (hardToday) {
+        undoCsEntries([hardToday], 1500);
+        applyCsState();
+        toast("本日の △ を取り消しました", 1500);
+        return;
+      }
+      const okToday = csTodayOkEntry.get(mk);
+      if (okToday) {
+        undoCsEntries([okToday], 1500);
+        applyCsState();
+        toast("本日の ○ を取り消しました", 1500);
+        return;
+      }
+      const st = csStats.get(mk);
+      const isEarly = st && st.n > 0 && csReachRatio(st, mk, Date.now()) < 1;
+      appendCsEntries([{ i: mk, t: nextCsTs(), r: 1, p: getItemImp(mk, st) }], 1500);
+      applyCsState();
+      toast(isEarly ? "期限前確認を記録（次回予定は維持）" : "○ を記録しました", 1600);
+    };
+
     const decBtn = document.createElement("button");
     decBtn.type = "button";
     decBtn.className = "miss-dec gen";
     decBtn.textContent = "−";
     decBtn.setAttribute("aria-label", "間違い回数を1減らす");
-    decBtn.title = "間違い回数を1減らす";
+    decBtn.title = "最新の × を1件取り消す";
     decBtn.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      const cur = missStore.get();
-      const next = Math.max(0, missCountOf(cur, mk) - 1);
-      if (next === 0) delete cur[mk]; else cur[mk] = next;
-      missStore.set(cur);
+      const st = csStats.get(mk);
+      const targetEntry = st && st.lastFailEntry;
+      if (!targetEntry) return;
+      const isToday = dayStart(targetEntry.t) === dayStart(Date.now());
+      const res = undoCsEntries([targetEntry], isToday ? 1500 : 5500);
       applyCsState();
-      toast(next === 0 ? "間違い回数を 0 に戻しました" : `間違い回数を × ${next} に戻しました`, 1500);
+      if (isToday) {
+        toast("本日の × を取り消しました", 1500);
+      } else {
+        showUndoToast("過去の × を1件取り消しました", () => {
+          restoreCsUndo(res);
+          applyCsState();
+          toast("取り消しを戻しました", 1500);
+        }, 5000);
+      }
     };
 
     const missBtn = document.createElement("button");
@@ -499,31 +1901,86 @@ function renderConsamaChapter(box, route) {
     missBtn.className = "miss-btn gen";
     missBtn.dataset.mk = mk;
     missBtn.setAttribute("aria-label", "間違い回数を1増やす");
-    missBtn.title = "タップで間違い回数を+1";
+    missBtn.title = "タップで × を記録（2日後復習へ）";
     missBtn.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      const cur = missStore.get();
-      const next = missCountOf(cur, mk) + 1;
-      cur[mk] = next;
-      missStore.set(cur);
+      appendCsEntries([{ i: mk, t: nextCsTs(), r: 0, p: getItemImp(mk) }], 1500);
       applyCsState();
-      toast(`間違い回数を × ${next} に記録しました`, 1500);
+      toast("× を記録しました（2日後復習へ）", 1500);
     };
 
-    tools.append(decBtn, missBtn);
+    tools.append(srsBtn, decBtn, missBtn);
     head.appendChild(tools);
 
     // 全隠しモード用ブロック付与（見出し・th は除外）
-    item.querySelectorAll("p, li, .kakomi, tbody tr, figure.zh").forEach((el) => {
-      if (el.closest(".item-head") || el.closest(".cs-gap-basis")) return;
-      if (el.tagName === "P" && el.closest(".kakomi, li, td, th, figure.zh")) return;
-      if (el.tagName === "LI" && el.closest("figure.zh")) return;
-      el.classList.add("cs-all-blk");
-    });
+    addAllBlkClasses(item);
   });
 
-  // 3. 図HTML（figure.zh > .wide）へ原寸/縮小トグルボタン
+  // 3. 節末一括完了バー
+  const secs = [...box.querySelectorAll("section.cs-sec[id]")];
+  if (secs.length) {
+    secs.forEach((sec) => {
+      if (!sec.querySelector(".cs-item[id]")) return;
+      const bar = document.createElement("div");
+      bar.className = "cs-sec-done-bar gen";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cs-bulk-btn";
+      btn.onclick = (ev) => {
+        ev.preventDefault();
+        const now = Date.now();
+        const keys = [...sec.querySelectorAll(".cs-item[id]:not(.cs-hidden)")]
+          .map((it) => missKeyOf(route, it.id))
+          .filter((mk) => isEligibleForBulkOk(mk, now));
+        runBulkOk(keys);
+      };
+      bar.appendChild(btn);
+      sec.appendChild(bar);
+    });
+  } else if (box.querySelector(".cs-item[id]")) {
+    const bar = document.createElement("div");
+    bar.className = "cs-sec-done-bar gen";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cs-bulk-btn";
+    btn.onclick = (ev) => {
+      ev.preventDefault();
+      const now = Date.now();
+      const keys = [...box.querySelectorAll(".cs-item[id]:not(.cs-hidden)")]
+        .map((it) => missKeyOf(route, it.id))
+        .filter((mk) => isEligibleForBulkOk(mk, now));
+      runBulkOk(keys);
+    };
+    bar.appendChild(btn);
+    box.appendChild(bar);
+  }
+
+  // 4. 「今日のみ」フィルタ専用の上部完了バナー＆末尾一括完了バー
+  const dueBanner = document.createElement("div");
+  dueBanner.className = "cs-due-banner gen cs-hidden";
+  const h1 = box.querySelector("h1");
+  if (h1) h1.after(dueBanner);
+  else box.prepend(dueBanner);
+
+  const dueBar = document.createElement("div");
+  dueBar.className = "cs-due-done-bar gen cs-hidden";
+  const dueBtn = document.createElement("button");
+  dueBtn.type = "button";
+  dueBtn.className = "cs-bulk-btn cs-bulk-due";
+  dueBtn.onclick = (ev) => {
+    ev.preventDefault();
+    const now = Date.now();
+    const quota = getCsQuotaState(route.root, now);
+    const keys = [...box.querySelectorAll(".cs-item[id]")]
+      .map((it) => missKeyOf(route, it.id))
+      .filter((mk) => quota.remainingSet.has(mk) && isEligibleForBulkOk(mk, now));
+    runBulkOk(keys);
+  };
+  dueBar.appendChild(dueBtn);
+  box.appendChild(dueBar);
+
+  // 5. 図HTML（figure.zh > .wide）へ原寸/縮小トグルボタン
   box.querySelectorAll("figure.zh").forEach((fig) => {
     if (!fig.querySelector(".wide")) return;
     const bar = document.createElement("div");
@@ -542,25 +1999,52 @@ function renderConsamaChapter(box, route) {
     fig.before(bar);
   });
 
-  // 4. 既知の note_links があれば即反映
+  // 6. 既知の note_links があれば即反映
   if (csNoteLinks[route.root]) injectConsamaNoteLinks(box, route);
 }
 
 function cycleMissFilter() {
   const box = $("#kmain");
   if (!box || !curRoute || !isConsamaRoot(curRoute.root) || curRoute.relPath === "index.html") return;
-  const misses = missStore.get();
-  const cnt2 = [...box.querySelectorAll(".cs-item[id]")]
-    .filter((item) => missCountOf(misses, missKeyOf(curRoute, item.id)) >= 2).length;
-  if (csMinMiss === 0) csMinMiss = 1;
-  else if (csMinMiss === 1 && cnt2 > 0) csMinMiss = 2;
-  else csMinMiss = 0;
+  if (curRoute.relPath === "__review__") {
+    csHideCtx = !csHideCtx;
+    csStore.set("kz.hideCtx", csHideCtx);
+    csRevCtxShown = !csHideCtx;
+    const ctxWrap = box.querySelector(".cs-rev-ctx");
+    if (ctxWrap) renderReviewCard(box, curRoute);
+    else syncReviewCsbar(box);
+    return;
+  }
+  const quota = getCsQuotaState(curRoute.root);
+  const items = [...box.querySelectorAll(".cs-item[id]")];
+  let dueRem = 0, cnt1 = 0, cnt2 = 0;
+  items.forEach((item) => {
+    const mk = missKeyOf(curRoute, item.id);
+    if (quota.remainingSet.has(mk)) dueRem++;
+    const st = csStats.get(mk);
+    const w = st ? st.w : 0;
+    if (w >= 1) cnt1++;
+    if (w >= 2) cnt2++;
+  });
+  const modes = ["all"];
+  if (dueRem > 0 || csFilter === "due") modes.push("due");
+  if (cnt1 > 0) modes.push("m1");
+  if (cnt2 > 0) modes.push("m2");
+  const idx = modes.indexOf(csFilter);
+  csFilter = modes[(idx + 1) % modes.length];
   applyCsState();
 }
 
 function applyCsState() {
   const box = $("#kmain");
   if (!box || !curRoute || !isConsamaRoot(curRoute.root) || curRoute.relPath === "index.html") return;
+  if (curRoute.relPath === "__review__") {
+    syncReviewCsbar(box);
+    return;
+  }
+  const now = Date.now();
+  if (dayStart(now) !== csLastDay) rebuildCsStats(now);
+  const quota = getCsQuotaState(curRoute.root, now);
   box.dataset.csMode = csMode;
 
   // 下部バーボタン状態更新
@@ -578,54 +2062,181 @@ function applyCsState() {
     }
   }
 
-  // 間違い回数表示・フィルタと件数更新（現在表示中の章のみ集計）
-  const misses = missStore.get();
+  // 各論点の状態・間違い回数集計
   const items = [...box.querySelectorAll(".cs-item[id]")];
-  let cnt1 = 0;
-  let cnt2 = 0;
-  const counts = items.map((item) => {
-    const c = missCountOf(misses, missKeyOf(curRoute, item.id));
-    const lv = missLevelOf(c);
-    if (c >= 1) cnt1++;
-    if (c >= 2) cnt2++;
+  let cnt1 = 0, cnt2 = 0, dueRem = 0;
+  const metaList = items.map((item) => {
+    const mk = missKeyOf(curRoute, item.id);
+    const st = csStats.get(mk);
+    const w = st ? st.w : 0;
+    const lv = missLevelOf(w);
+    const inDue = quota.remainingSet.has(mk);
+    if (w >= 1) cnt1++;
+    if (w >= 2) cnt2++;
+    if (inDue) dueRem++;
     item.dataset.missLv = lv;
+
+    const sb = item.querySelector(":scope > .item-head button.srs-btn");
+    if (sb) {
+      if (csTodayFailEntry.has(mk)) {
+        sb.dataset.srs = "fail";
+        sb.textContent = "×済";
+        sb.title = "本日 × 記録済み（− で取消）";
+      } else if (csTodayHardEntry.has(mk)) {
+        sb.dataset.srs = "hard";
+        sb.textContent = "△済";
+        sb.title = "本日 △ 記録済み（タップで取消）";
+      } else if (csTodayOkEntry.has(mk)) {
+        sb.dataset.srs = "ok";
+        sb.textContent = "✓";
+        sb.title = "本日 ○ 記録済み（タップで取消）";
+      } else if (!st || !st.n) {
+        sb.dataset.srs = "new";
+        sb.textContent = "未";
+        sb.title = "タップで ○（初回学習）を記録";
+      } else if (inDue || csReachRatio(st, mk, now) >= 1) {
+        sb.dataset.srs = "due";
+        sb.textContent = "今日";
+        sb.title = "期限到来（タップで ○ を記録）";
+      } else {
+        sb.dataset.srs = "wait";
+        sb.textContent = `あと${csRemainDays(st, mk, now)}日`;
+        sb.title = "期限前確認を記録（次回予定は維持）";
+      }
+    }
+
     const mb = item.querySelector(":scope > .item-head button.miss-btn");
     if (mb) {
       mb.dataset.missLv = lv;
-      mb.textContent = `× ${c}`;
+      mb.textContent = `× ${w}`;
     }
     const db = item.querySelector(":scope > .item-head button.miss-dec");
-    if (db) db.classList.toggle("show", c >= 1);
-    return c;
+    if (db) db.classList.toggle("show", w >= 1);
+    return { item, mk, w, inDue };
   });
 
-  if (csMinMiss === 2 && cnt2 === 0) csMinMiss = cnt1 > 0 ? 1 : 0;
-  box.dataset.csMinMiss = String(csMinMiss);
+  if (csFilter === "m2" && cnt2 === 0) csFilter = cnt1 > 0 ? "m1" : "all";
+  if (csFilter === "m1" && cnt1 === 0) csFilter = "all";
+  box.dataset.csFilter = csFilter;
 
-  items.forEach((item, i) => {
-    const c = counts[i];
-    const visible = csMinMiss === 0 || (csMinMiss === 1 && c >= 1) || (csMinMiss === 2 && c >= 2);
+  metaList.forEach(({ item, w, inDue }) => {
+    const visible = csFilter === "all"
+      || (csFilter === "due" && inDue)
+      || (csFilter === "m1" && w >= 1)
+      || (csFilter === "m2" && w >= 2);
     item.classList.toggle("cs-hidden", !visible);
   });
   box.querySelectorAll("section.cs-sec[id]").forEach((sec) => {
-    if (csMinMiss === 0) { sec.classList.remove("cs-hidden"); return; }
+    if (csFilter === "all") { sec.classList.remove("cs-hidden"); return; }
     const hasVisible = sec.querySelector(".cs-item[id]:not(.cs-hidden)");
     sec.classList.toggle("cs-hidden", !hasVisible);
   });
 
-  const missBtn = $("#cs-miss-filter");
-  if (missBtn) {
-    missBtn.classList.toggle("on", csMinMiss === 1);
-    missBtn.classList.toggle("on-lv2", csMinMiss === 2);
-    if (csMinMiss === 0) missBtn.textContent = `×のみ ${cnt1}/${items.length}`;
-    else if (csMinMiss === 1) missBtn.textContent = `×1+ (${cnt1}件)`;
-    else missBtn.textContent = `×2+ (${cnt2}件)`;
+  // 節末一括完了バー更新
+  box.querySelectorAll(".cs-sec-done-bar").forEach((bar) => {
+    if (csFilter === "due") { bar.classList.add("cs-hidden"); return; }
+    bar.classList.remove("cs-hidden");
+    const scope = bar.closest("section.cs-sec[id]") || box;
+    const visItems = [...scope.querySelectorAll(".cs-item[id]:not(.cs-hidden)")];
+    let elig = 0, failToday = 0, skippedC = 0;
+    visItems.forEach((it) => {
+      const mk = missKeyOf(curRoute, it.id);
+      const imp = getItemImp(mk, csStats.get(mk));
+      if (imp === "C" && !csDoneToday.has(mk)) { skippedC++; return; }
+      if (isEligibleForBulkOk(mk, now, imp)) elig++;
+      else if (csTodayFailEntry.has(mk)) failToday++;
+    });
+    const btn = bar.querySelector("button.cs-bulk-btn");
+    if (!btn) return;
+    btn.disabled = elig === 0;
+    const notes = [];
+    if (failToday > 0) notes.push(`本日×${failToday}保持`);
+    if (skippedC > 0) notes.push(`C${skippedC}除外`);
+    btn.textContent = elig > 0
+      ? `✓ この節を完了（${elig}論点を○${notes.length ? `・${notes.join("/")}` : ""}）`
+      : `✓ この節は処理済み${notes.length ? `（${notes.join("/")}）` : ""}`;
+  });
+
+  // 「今日のみ」フィルタ専用バー・完了バナー更新
+  const dueBar = box.querySelector(".cs-due-done-bar");
+  if (dueBar) {
+    if (csFilter === "due" && dueRem > 0) {
+      dueBar.classList.remove("cs-hidden");
+      const btn = dueBar.querySelector("button.cs-bulk-due");
+      if (btn) btn.textContent = `✓ 表示中の今日分を完了（残り ${dueRem} 論点を○）`;
+    } else {
+      dueBar.classList.add("cs-hidden");
+    }
+  }
+  const dueBanner = box.querySelector(".cs-due-banner");
+  if (dueBanner) {
+    if (csFilter === "due" && dueRem === 0) {
+      dueBanner.textContent = "";
+      dueBanner.classList.remove("cs-hidden");
+      const curStem = curRoute.relPath.replace(/\.html$/, "");
+      const nextChap = quota.sortedChaps.find((c) => c.stem !== curStem);
+      const t = document.createElement("span");
+      if (nextChap) {
+        t.textContent = "この章の今日分は完了しました！";
+        const nb = document.createElement("button");
+        nb.type = "button";
+        nb.textContent = `次の章へ（${nextChap.stem}・残り${nextChap.count}）→`;
+        nb.onclick = () => {
+          try { sessionStorage.setItem("kz.startDue", "1"); } catch {}
+          location.hash = `${curRoute.root}/${nextChap.stem}`;
+        };
+        dueBanner.append(t, nb);
+      } else {
+        t.textContent = "🎉 今日の復習完了！";
+        const actions = document.createElement("span");
+        actions.className = "cs-due-banner-actions";
+        if (quota.overflowCount > 0) {
+          const more = document.createElement("button");
+          more.type = "button";
+          more.textContent = `さらに10論点続ける（+${quota.overflowCount}）`;
+          more.onclick = () => {
+            csExtraCap[curRoute.root] = (csExtraCap[curRoute.root] || 0) + 10;
+            csQuotaCache = {};
+            const q2 = getCsQuotaState(curRoute.root);
+            const nc = q2.sortedChaps[0];
+            if (nc && nc.stem !== curStem) {
+              try { sessionStorage.setItem("kz.startDue", "1"); } catch {}
+              location.hash = `${curRoute.root}/${nc.stem}`;
+            } else {
+              applyCsState();
+            }
+          };
+          actions.appendChild(more);
+        }
+        const home = document.createElement("button");
+        home.type = "button";
+        home.textContent = "目次へ戻る";
+        home.onclick = () => { location.hash = curRoute.root; };
+        actions.appendChild(home);
+        dueBanner.append(t, actions);
+      }
+    } else {
+      dueBanner.classList.add("cs-hidden");
+      dueBanner.textContent = "";
+    }
   }
 
-  // 絞り込み0件案内バナー
+  // 下部フィルタボタン表示
+  const missBtn = $("#cs-miss-filter");
+  if (missBtn) {
+    missBtn.classList.toggle("on", csFilter === "m1");
+    missBtn.classList.toggle("on-lv2", csFilter === "m2");
+    missBtn.classList.toggle("on-due", csFilter === "due");
+    if (csFilter === "due") missBtn.textContent = `今日 (${dueRem})`;
+    else if (csFilter === "m1") missBtn.textContent = `×1+ (${cnt1})`;
+    else if (csFilter === "m2") missBtn.textContent = `×2+ (${cnt2})`;
+    else missBtn.textContent = dueRem > 0 ? `今日${dueRem}/×${cnt1}` : `× ${cnt1}/${items.length}`;
+  }
+
+  // 絞り込み0件案内バナー（due は上の専用完了バナーを使う）
   box.querySelectorAll(".cs-empty-miss").forEach((el) => el.remove());
-  const matchCnt = csMinMiss === 1 ? cnt1 : (csMinMiss === 2 ? cnt2 : items.length);
-  if (csMinMiss > 0 && matchCnt === 0) {
+  const matchCnt = csFilter === "m1" ? cnt1 : (csFilter === "m2" ? cnt2 : items.length);
+  if ((csFilter === "m1" || csFilter === "m2") && matchCnt === 0) {
     const banner = document.createElement("div");
     banner.className = "cs-empty-miss gen";
     const span = document.createElement("span");
@@ -633,7 +2244,7 @@ function applyCsState() {
     const resetBtn = document.createElement("button");
     resetBtn.type = "button";
     resetBtn.textContent = "すべて表示に戻す";
-    resetBtn.onclick = () => { csMinMiss = 0; applyCsState(); };
+    resetBtn.onclick = () => { csFilter = "all"; applyCsState(); };
     banner.append(span, resetBtn);
     box.prepend(banner);
   }
@@ -894,8 +2505,8 @@ function jump(anchor, smooth, again, highlight) {
   if (!again) target = anchor;
   if (!anchor) { window.scrollTo(0, 0); return; }
   let el = document.getElementById(anchor);
-  if (el && curRoute && isConsamaRoot(curRoute.root) && csMinMiss > 0 && el.closest(".cs-hidden")) {
-    csMinMiss = 0;
+  if (el && curRoute && isConsamaRoot(curRoute.root) && csFilter !== "all" && el.closest(".cs-hidden")) {
+    csFilter = "all";
     applyCsState();
     toast("絞り込みを解除しました");
   }
@@ -1075,7 +2686,34 @@ $("#ktoc").onclick = () => {
   if (!nav.classList.contains("hidden")) nav.scrollIntoView({ block: "start" });
 };
 window.addEventListener("hashchange", show);
+window.addEventListener("online", () => { runCsSync(false); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    dismissUndoToast();
+    if (csPending.length) {
+      clearTimeout(csSyncTimer);
+      runCsSync(false);
+    }
+  } else if (document.visibilityState === "visible") {
+    if (dayStart(Date.now()) !== csLastDay) {
+      rebuildCsStats();
+      if (curRoute && isConsamaRoot(curRoute.root)) {
+        if (curRoute.relPath === "index.html") renderConsamaIndex($("#kmain"), curRoute);
+        else if (curRoute.relPath !== "__review__") applyCsState();
+      }
+    }
+    runCsSync(false);
+  }
+});
+window.addEventListener("pagehide", () => {
+  dismissUndoToast();
+  if (csPending.length) {
+    clearTimeout(csSyncTimer);
+    runCsSync(false);
+  }
+});
 if ("scrollRestoration" in history) history.scrollRestoration = "manual";
 if ("serviceWorker" in navigator && !DEV) navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {});
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 show();
+runCsSync(false);
