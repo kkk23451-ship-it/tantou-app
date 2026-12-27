@@ -34,6 +34,7 @@ let openState = store.get("open", {});    // 一覧で開いている章・節
 let gradSet = new Set(Array.isArray(store.get("grad", [])) ? store.get("grad", []).filter((x) => typeof x === "string") : []);
 let hideHead = !!store.get("hideHead", false);
 let grpCursor = {};                       // 混同G全問当日済時のラウンドロビン進行位置
+let checkMode = null;                     // 揮発メモリ専用：{ ch, since, limit, extra }（localStorage不書込）
 
 // 混同しやすい4グループ（章番号定数）
 const GROUPS = [
@@ -272,6 +273,7 @@ function grpOrder(gid, now = Date.now()) {
 const isGrpValid = (gid) => grpPool(gid).chCount >= 2;
 
 function inScope(q, sc = scope) {
+  if (checkMode) return q.ch === checkMode.ch;
   if (sc.type === "ch") return q.ch === sc.ch;
   if (sc.type === "sec") return q.ch === sc.ch && q.sec === sc.sec;
   if (sc.type === "one") return q.id === sc.id;
@@ -284,16 +286,52 @@ function inScope(q, sc = scope) {
   return !isGrad(q.id) && !(stats.get(q.id)?.x);
 }
 function scopeLabel(sc = scope) {
+  if (checkMode) return `🔍 検算：第${checkMode.ch}章 ${titles[checkMode.ch] || ""}`;
   if (sc.type === "ch") return `第${sc.ch}章 ${titles[sc.ch] || ""}`;
   if (sc.type === "sec") return `第${sc.ch}章 ${sc.sec}`;
   if (sc.type === "one") return `この問題だけ`;
   if (sc.type === "grp") { const g = groupById(sc.id); return g ? `混同G：${g.name}` : "おまかせ（到達度の高い順）"; }
   return "おまかせ（到達度の高い順）";
 }
+function getCheckProgress(now = Date.now()) {
+  if (!checkMode) return null;
+  const chapQs = Q.filter((q) => q.ch === checkMode.ch);
+  const idSet = new Set(chapQs.map((q) => q.id));
+  const chapSolved = new Set();
+  const todaySolved = new Set();
+  const d0 = dayStart(now);
+  for (const arr of Object.values(logs)) {
+    if (!Array.isArray(arr)) continue;
+    for (const x of arr) {
+      if (!x || x.m !== undefined || typeof x.t !== "number" || x.t < checkMode.since) continue;
+      if (!idSet.has(x.i)) continue;
+      chapSolved.add(x.i);
+      if (dayStart(x.t) === d0) todaySolved.add(x.i);
+    }
+  }
+  return { chapQs, chapTotal: chapQs.length, chapSolved, chapDone: chapSolved.size, todayDone: todaySolved.size };
+}
+function parseCheckHash() {
+  const h = location.hash || "";
+  const m = /^#check=(\d+)&since=(\d+)(?:&limit=(\d+))?$/.exec(h);
+  if (!m) return null;
+  const ch = Number(m[1]);
+  const since = Number(m[2]);
+  const limit = m[3] ? Number(m[3]) : 20;
+  if (!Number.isInteger(ch) || ch < 1 || ch > 40) return null;
+  if (!Number.isFinite(since) || since <= 0) return null;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return null;
+  return { ch, since, limit, extra: 0 };
+}
 function solvedToday(q, now) { const s = stats.get(q.id); return !!(s && s.n && s.last != null && daysBetween(now, s.last) <= 0); }
 
 function pickNext() {
   const now = Date.now(), d = dayStart(now);
+  if (checkMode) {
+    const prog = getCheckProgress(now);
+    if (!prog || !prog.chapTotal) return null;
+    return prog.chapQs.find((q) => !prog.chapSolved.has(q.id)) || null;
+  }
   if (scope.type === "grp") {
     const order = grpOrder(scope.id, now);
     if (!order.length) return null;
@@ -414,10 +452,24 @@ function answerHtml(q) {
     ${tf && q.b ? `<div class="basis">${esc(q.b)}</div>` : ""}
     <div class="qtext">${explain(q.e) || '<p class="muted">（解説なし）</p>'}</div>`;
 }
-function setCur(c) { cur = c; store.set("cur", c); }
-function setScope(sc) { scope = sc; store.set("scope", sc); updateBar(); }
+function setCur(c) { cur = c; if (!checkMode) store.set("cur", c); }
+function setScope(sc) { checkMode = null; scope = sc; store.set("scope", sc); updateBar(); }
 function updateBar() {
   $("#scope-label").textContent = scopeLabel();
+  if (checkMode && Q.length) {
+    const prog = getCheckProgress(Date.now());
+    const lim = checkMode.limit + checkMode.extra;
+    $("#quota").innerHTML = `検算進捗 <b>${prog.chapDone}</b>/${prog.chapTotal}問・今日 <b>${prog.todayDone}</b>/${lim}問 <button id="to-consama" class="link">← コンサマへ戻る</button>`;
+    const tc = $("#to-consama");
+    if (tc) tc.onclick = () => {
+      if (prog.chapTotal > 0 && prog.chapDone >= prog.chapTotal) {
+        try { sessionStorage.setItem("kz.qdoneStem", "c" + String(checkMode.ch).padStart(2, "0")); } catch {}
+      }
+      location.href = "kyozai.html#consama";
+    };
+    document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.v === view));
+    return;
+  }
   const { left, done, doneNew } = quota();
   let inSc = "";
   if (scope.type !== "all" && Q.length) {
@@ -441,6 +493,30 @@ function renderQuiz() {
   updateBar();
   const main = $("#main");
   if (!Q.length) { main.innerHTML = `<p class="muted pad">問題がまだ読み込まれていません。⚙ から設定してください。</p>`; return; }
+  if (checkMode && (!cur || cur.stage === "q")) {
+    const prog = getCheckProgress(Date.now());
+    const lim = checkMode.limit + checkMode.extra;
+    const stem = "c" + String(checkMode.ch).padStart(2, "0");
+    if (prog.chapTotal > 0 && prog.chapDone >= prog.chapTotal) {
+      main.innerHTML = `<div class="card check-done"><h3>🎉 第${checkMode.ch}章の検算が完了しました</h3>
+        <p class="note">全 ${prog.chapTotal} 問の検算が終わりました。コンサマへ戻って完了を記録します。</p>
+        <div class="btn-row"><button id="chk-finish" class="btn">コンサマへ戻って完了にする</button></div></div>`;
+      $("#chk-finish").onclick = () => {
+        try { sessionStorage.setItem("kz.qdoneStem", stem); } catch {}
+        location.href = "kyozai.html#consama";
+      };
+      return;
+    }
+    if (prog.todayDone >= lim) {
+      const rem = Math.max(0, prog.chapTotal - prog.chapDone);
+      main.innerHTML = `<div class="card check-done"><h3>🎉 今日の検算（${prog.todayDone}問）が完了しました</h3>
+        <p class="note">第${checkMode.ch}章の進捗：${prog.chapDone} / ${prog.chapTotal} 問（残り ${rem} 問は明日へ繰り越せます）</p>
+        <div class="btn-row"><button id="chk-back" class="btn">コンサマへ戻る</button><button id="chk-more" class="btn sub">さらに10問続ける</button></div></div>`;
+      $("#chk-back").onclick = () => { location.href = "kyozai.html#consama"; };
+      $("#chk-more").onclick = () => { checkMode.extra += 10; setCur(null); renderQuiz(); window.scrollTo(0, 0); };
+      return;
+    }
+  }
   let q = cur && byId.get(cur.id);
   if (!q || (cur.stage === "q" && !inScope(q))) {
     q = pickNext();
@@ -450,7 +526,7 @@ function renderQuiz() {
   const s = stats.get(q.id);
   const r = reachRatio(q);
   const tf = q.v === "正しい" || q.v === "誤り";
-  const maskHead = hideHead && cur.stage === "q" && (scope.type === "all" || scope.type === "grp" || scope.type === "ch");
+  const maskHead = cur.stage === "q" && (checkMode ? true : (hideHead && (scope.type === "all" || scope.type === "grp" || scope.type === "ch")));
   const headChip = maskHead ? "" : `<span class="chip">第${q.ch}章 ${q.no ? "問題" + q.no : esc(q.id)}</span>`;
   const secLine = maskHead ? "" : `<div class="meta">${esc(q.sec)}</div>`;
   let body = `<div class="card"><div class="meta">${headChip}${chips(q)}${inQuota(q) ? '<span class="chip quota">ノルマ</span>' : ""}${isGrad(q.id) ? '<span class="chip grad">卒業</span>' : ""}</div>
@@ -874,8 +950,15 @@ function loadQuestions(text) {
 
 // ---------- 起動 ----------
 async function boot() {
+  const parsedCheck = parseCheckHash();
+  if (parsedCheck) {
+    checkMode = parsedCheck;
+    cur = null;
+    try { history.replaceState(null, "", location.pathname + location.search); } catch {}
+  }
   document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => {
     const v = b.dataset.v;
+    if (v !== "quiz") checkMode = null;
     if (v === "quiz") renderQuiz(); else if (v === "list") renderList(); else if (v === "history") renderHistory(); else renderSettings();
     window.scrollTo(0, 0);
   }));
@@ -889,11 +972,14 @@ async function boot() {
     if (rawRet) {
       sessionStorage.removeItem("tt.retState");
       const ret = JSON.parse(rawRet);
-      if (Array.isArray(ret.recent)) recent = ret.recent;
-      if (ret.grpCursor && typeof ret.grpCursor === "object") grpCursor = ret.grpCursor;
-      if (ret.fromView) view = ret.fromView;
+      if (!checkMode) {
+        if (Array.isArray(ret.recent)) recent = ret.recent;
+        if (ret.grpCursor && typeof ret.grpCursor === "object") grpCursor = ret.grpCursor;
+        if (ret.fromView) view = ret.fromView;
+      }
     }
   } catch {}
+  if (checkMode) view = "quiz";
   showSync();
   if (!text && !store.get("token", "")) renderSettings();
   else if (view === "list") renderList();

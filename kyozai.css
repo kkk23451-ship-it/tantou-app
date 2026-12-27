@@ -363,3 +363,30 @@ body.is-consama #kmain button.cs-bulk-due { background: var(--kacc); border-colo
 body.is-consama #kmain .cs-due-banner { display: flex; flex-direction: column; gap: 8px; padding: 12px; margin: 10px 0 14px; border: 1px solid var(--cs-ok-border); border-radius: 8px; background: var(--cs-ok-bg); color: var(--cs-ok-ink); font-size: 14px; font-weight: 700; }
 body.is-consama #kmain .cs-due-banner-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 body.is-consama #kmain .cs-due-banner button { padding: 7px 12px; border: 1px solid var(--cs-ok-border); border-radius: 7px; background: var(--bg); color: var(--fg); font: 700 12px/1.2 -apple-system, "Hiragino Sans", sans-serif; cursor: pointer; }
+
+/* ---------- 直列3ステップ・解放トグル・新規進捗バナー ---------- */
+body.is-consama #kmain .cs-step { padding: 8px 0; border-top: 1px solid var(--kline); }
+body.is-consama #kmain .cs-step:first-of-type { border-top: 0; padding-top: 2px; }
+body.is-consama #kmain .cs-step.is-locked { opacity: .68; }
+body.is-consama #kmain .cs-step-lock { margin: 2px 0; font-size: 12px; color: var(--kmuted); line-height: 1.45; }
+body.is-consama #kmain .cs-step-done-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: 12.5px; color: var(--cs-ok-ink); font-weight: 600; }
+body.is-consama #kmain .cs-step-brake { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin: 0 0 6px; padding: 5px 8px; border: 1px solid var(--cs-hard-border); border-radius: 6px; background: var(--cs-hard-bg); color: var(--cs-hard-ink); font-size: 11.5px; }
+body.is-consama #kmain .cs-step-subrow { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px; }
+body.is-consama #kmain .cs-step-hint { font-size: 11px; color: var(--kmuted); }
+body.is-consama #kmain button.cs-step-subbtn { padding: 3px 8px; border: 1px solid var(--kline); border-radius: 999px; background: var(--bg); color: var(--fg); font: 600 11px/1.2 -apple-system, "Hiragino Sans", sans-serif; cursor: pointer; white-space: nowrap; }
+body.is-consama #kmain .cs-rp-new { background: var(--cs-ok-border); }
+body.is-consama #kmain .cs-rp-check { background: var(--kacc); }
+body.is-consama #kmain .cs-rp-ok { background: var(--cs-ok-border); }
+body.is-consama #kmain .cs-rp-details { margin-top: 8px; font-size: 12px; }
+body.is-consama #kmain .cs-rp-details summary { cursor: pointer; color: var(--kmuted); user-select: none; }
+body.is-consama #kmain .cs-rp-alldone { margin: 8px 0 0; padding: 7px 10px; border-radius: 8px; background: var(--cs-ok-bg); border: 1px solid var(--cs-ok-border); color: var(--cs-ok-ink); font-size: 13px; font-weight: 700; text-align: center; }
+
+body.is-consama #kmain .cs-idx-qdone { padding: 1px 5px; border-radius: 999px; background: var(--cs-ok-bg); border: 1px solid var(--cs-ok-border); color: var(--cs-ok-ink); font-size: 10px; font-weight: 700; white-space: nowrap; }
+body.is-consama #kmain button.cs-idx-unlock { padding: 2px 7px; border-radius: 999px; border: 1px solid var(--kline); background: var(--bg); color: var(--kmuted); font: 600 10.5px/1.2 -apple-system, "Hiragino Sans", sans-serif; cursor: pointer; white-space: nowrap; }
+body.is-consama #kmain button.cs-idx-unlock.on { border-color: var(--cs-ok-border); background: var(--cs-ok-bg); color: var(--cs-ok-ink); }
+
+body.is-consama #kmain .cs-new-banner { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; margin: 8px 0 12px; border: 1px solid var(--kline); border-radius: 8px; background: var(--shade); font-size: 12.5px; font-weight: 600; }
+body.is-consama #kmain .cs-new-banner.is-done { border-color: var(--cs-ok-border); background: var(--cs-ok-bg); color: var(--cs-ok-ink); }
+body.is-consama #kmain .cs-new-banner-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+body.is-consama #kmain .cs-new-banner button { padding: 5px 10px; border: 1px solid var(--kline); border-radius: 7px; background: var(--bg); color: var(--fg); font: 600 11.5px/1.2 -apple-system, "Hiragino Sans", sans-serif; cursor: pointer; }
+body.is-consama #kmain .cs-new-banner button.is-primary { border-color: var(--cs-ok-border); background: var(--cs-ok-border); color: #fff; }

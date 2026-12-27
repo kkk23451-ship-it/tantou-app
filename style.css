@@ -150,3 +150,6 @@ details.q.h { margin-left: 0; }
 .cs-link-btn:active { opacity: .65; }
 textarea#grad-io { width: 100%; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); resize: vertical; }
 .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.check-done h3 { margin: 0 0 8px; font-size: 18px; }
+.check-done .btn-row { margin-top: 12px; }
+.check-done .btn { margin-top: 0; }

@@ -43,7 +43,18 @@ const CS_DAY = 86400000;
 const CS_MIGRATE_TS_BASE = Date.UTC(2026, 11, 25, 0, 0, 0);
 const CS_DAILY_CAPS = [10, 15, 20, 30];
 const CS_VALID_KEY = /^(consama|consama_kigyo)\/[A-Za-z0-9_-]+#[A-Za-z0-9_-]+$/;
+const CS_VALID_CHAP_KEY = /^(consama|consama_kigyo)\/[A-Za-z0-9_-]+$/;
 const CS_IMP_RE = /〔([ＡＢＣABC])〕/;
+const CS_ZAIRI_INITIAL_QUEUE = ["c09", "c03", "c07", "c05", "c10", "c11", "c28", "c22", "c27", "c01", "c02", "c04", "c06", "c08", "c21", "c26"];
+const CS_ZAIRI_INITIAL_SET = new Set(CS_ZAIRI_INITIAL_QUEUE);
+const CS_ZAIRI_NO_QUIZ = new Set(["c00", "c20"]);
+const CS_NEW_GOAL_BASE = 12;
+const CS_NEW_GOAL_SLOW = 6;
+const CS_BRAKE_WEAK_DUE = 15;
+const CS_BRAKE_OVERFLOW = 25;
+const CS_CHECK_RATIO = 0.8;
+const CS_CHECK_LIMIT_BASE = 20;
+const CS_CHECK_LIMIT_BOOST = 30;
 const normImp = (c) => (c === "Ａ" || c === "A" ? "A" : c === "Ｃ" || c === "C" ? "C" : c === "Ｂ" || c === "B" ? "B" : null);
 
 const csStore = {
@@ -72,15 +83,19 @@ let csImpMap = (() => {
   return v && typeof v === "object" && !Array.isArray(v) ? v : {};
 })();
 let csDailyCap = (() => {
-  const n = Number(csStore.get("kz.dailyCap", 15));
-  return CS_DAILY_CAPS.includes(n) ? n : 15;
+  const n = Number(csStore.get("kz.dailyCap", 20));
+  return CS_DAILY_CAPS.includes(n) ? n : 20;
+})();
+let csIndexMeta = (() => {
+  const v = csStore.get("kz.csIndexMeta", {});
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
 })();
 let csHideCtx = (() => {
   const v = csStore.get("kz.hideCtx", true);
   return v !== false;
 })();
 
-const csLogKey = (x) => `${x.t}|${x.i}|${x.u !== undefined ? "u" + x.u : "r" + x.r}`;
+const csLogKey = (x) => `${x.t}|${x.i}|${x.act ? "a" + x.act : (x.u !== undefined ? "u" + x.u : "r" + x.r)}`;
 const dayStart = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const daysBetween = (a, b) => Math.round((dayStart(a) - dayStart(b)) / CS_DAY);
 function dayHash(dayMs, key) {
@@ -109,12 +124,16 @@ let csNoteLinks = {};    // root → { key: url }
 let csMode = "red";      // "off" | "red" | "all"
 let csFilter = "all";    // "all" | "due" | "m1" | "m2"
 let csStats = new Map();
+let csActs = new Map();       // "root/stem" → { unlockTs, lockTs, qstartTs, qdoneTs }
 let csDoneToday = new Set();
 let csTodayOkEntry = new Map();
 let csTodayFailEntry = new Map();
 let csTodayHardEntry = new Map();
 let csQuotaCache = {};   // root → quota state
 let csExtraCap = {};     // root → extra items added today
+let csBrakeBypassDay = {}; // root → dayStart(now) when manual override active
+let csQuizChMap = null;  // Map<chNum, Set<qid>> from tantou-app questions.json cache (read-only)
+let csQuizChLoading = false;
 let csLastDay = dayStart(Date.now());
 let csSyncing = false;
 let csSyncTimer = null;
@@ -211,8 +230,31 @@ function migrateLegacyMisses() {
   try { localStorage.setItem("kz.missMigrated", "1"); } catch {}
 }
 
-// 重要度解決の優先順位：最新HTML解析値（kz.csImp）＞ 同期ログ最新 p ＞ 既定 "B"
+// 重要度解決の優先順位：目次C論点メタ(kz.csIndexMeta) ＞ 最新HTML解析値(kz.csImp) ＞ 同期ログ最新 p ＞ 既定 "B"
+function isCItem(root, stem, itemId, st = null) {
+  const cList = csIndexMeta[root] && csIndexMeta[root].cIds && csIndexMeta[root].cIds[stem];
+  if (Array.isArray(cList) && cList.includes(itemId)) return true;
+  const key = `${root}/${stem}#${itemId}`;
+  return getItemImp(key, st) === "C";
+}
+function isCKey(key, st = null) {
+  const sl = key.indexOf("/");
+  const hs = key.indexOf("#");
+  if (sl > 0 && hs > sl) {
+    return isCItem(key.slice(0, sl), key.slice(sl + 1, hs), key.slice(hs + 1), st);
+  }
+  return getItemImp(key, st) === "C";
+}
 function getItemImp(key, st = null) {
+  const sl = key.indexOf("/");
+  const hs = key.indexOf("#");
+  if (sl > 0 && hs > sl) {
+    const root = key.slice(0, sl);
+    const stem = key.slice(sl + 1, hs);
+    const itemId = key.slice(hs + 1);
+    const cList = csIndexMeta[root] && csIndexMeta[root].cIds && csIndexMeta[root].cIds[stem];
+    if (Array.isArray(cList) && cList.includes(itemId)) return "C";
+  }
   const cached = csImpMap[key];
   if (cached === "A" || cached === "B" || cached === "C") return cached;
   const fromLog = st && st.lastImp;
@@ -296,11 +338,26 @@ function buildCsStats(until = Infinity) {
     if (!tombCanceled.has(`${x.i}|${x.t}`)) canceled.add(`${x.i}|${x.u}`);
   }
   const events = [];
+  const actMap = new Map();
+  const actEvents = [];
   for (const x of dedup.values()) {
     if (x.u !== undefined) continue;
+    if (typeof x.act === "string" && CS_VALID_CHAP_KEY.test(x.i)) {
+      if (!canceled.has(`${x.i}|${x.t}`)) actEvents.push(x);
+      continue;
+    }
     if (x.r !== 0 && x.r !== 1 && x.r !== 2) continue;
     if (canceled.has(`${x.i}|${x.t}`)) continue;
     events.push(x);
+  }
+  actEvents.sort((a, b) => a.t - b.t || (a.i < b.i ? -1 : a.i > b.i ? 1 : 0));
+  for (const x of actEvents) {
+    let a = actMap.get(x.i);
+    if (!a) { a = { unlockTs: 0, lockTs: 0, qstartTs: 0, qdoneTs: 0 }; actMap.set(x.i, a); }
+    if (x.act === "unlock" && x.t > a.unlockTs) a.unlockTs = x.t;
+    else if (x.act === "lock" && x.t > a.lockTs) a.lockTs = x.t;
+    else if (x.act === "qstart" && x.t > a.qstartTs) a.qstartTs = x.t;
+    else if (x.act === "qdone" && x.t > a.qdoneTs) a.qdoneTs = x.t;
   }
   events.sort((a, b) => a.t - b.t || (a.i < b.i ? -1 : a.i > b.i ? 1 : 0));
 
@@ -309,12 +366,13 @@ function buildCsStats(until = Infinity) {
     let st = stMap.get(x.i);
     if (!st) {
       st = {
-        n: 0, w: 0, h: 0, s: 0, l: null, last: null, lastHard: false, lastImp: null,
+        n: 0, w: 0, h: 0, s: 0, l: null, last: null, firstTs: x.t, lastHard: false, lastImp: null,
         lastOkLogDay: null, lastFailLogDay: null, lastHardLogDay: null,
         lastFailEntry: null, lastOkEntry: null, lastHardEntry: null, failEntries: [],
       };
       stMap.set(x.i, st);
     }
+    if (x.t < st.firstTs) st.firstTs = x.t;
     if (x.p === "A" || x.p === "B" || x.p === "C") st.lastImp = x.p;
     const logDay = dayStart(x.t);
     if (x.r === 0) {
@@ -361,14 +419,15 @@ function buildCsStats(until = Infinity) {
       }
     }
   }
-  return { stMap, events };
+  return { stMap, events, actMap };
 }
 
 function rebuildCsStats(now = Date.now()) {
   const d = dayStart(now);
   csLastDay = d;
-  const { stMap, events } = buildCsStats(Infinity);
+  const { stMap, events, actMap } = buildCsStats(Infinity);
   csStats = stMap;
+  csActs = actMap;
   csDoneToday = new Set();
   csTodayOkEntry = new Map();
   csTodayFailEntry = new Map();
@@ -952,18 +1011,26 @@ async function show() {
 
   // 短答アプリからの逆引き着地時：即座に読める状態へ強制解除
   let fromQuizJump = false;
+  let fromNewStart = false;
   if (isCsChapter) {
     try {
       if (sessionStorage.getItem("tt.csJump") === "1") {
         sessionStorage.removeItem("tt.csJump");
         sessionStorage.removeItem("kz.startDue");
+        sessionStorage.removeItem("kz.startNew");
         csMode = "off";
         csFilter = "all";
         fromQuizJump = true;
       } else if (sessionStorage.getItem("kz.startDue") === "1") {
         sessionStorage.removeItem("kz.startDue");
+        sessionStorage.removeItem("kz.startNew");
         csMode = "red";
         csFilter = "due";
+      } else if (sessionStorage.getItem("kz.startNew") === "1") {
+        sessionStorage.removeItem("kz.startNew");
+        csMode = "red";
+        csFilter = "all";
+        fromNewStart = true;
       } else if (routeKeyOf(route) !== routeKeyOf(curRoute)) {
         csFilter = "all";
       }
@@ -1036,7 +1103,11 @@ async function show() {
     applyCsState();
   }
 
-  jump(route.anchor, true, false, isCsChapter);
+  let anchorToJump = route.anchor;
+  if (!anchorToJump && fromNewStart && isCsChapter) {
+    anchorToJump = findFirstUnseenABItemId($("#kmain"), route);
+  }
+  jump(anchorToJump, true, false, isCsChapter);
   setTimeout(() => { if (target) jump(target, false, true, false); }, 300);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (target) jump(target, false, true, false); });
 }
@@ -1126,7 +1197,242 @@ function render(text, route) {
   if (notionLinks) injectNotionLinks(box, route.relPath);
 }
 
-// ---------- コンサマ目次ページ（今日の復習パネル・章バッジ） ----------
+// ---------- コンサマ自動進行（解放・新規12論点・短答アプリ検算連携） ----------
+function stemToChNum(stem) {
+  const m = /^c(\d{2})$/.exec(stem || "");
+  return m ? Number(m[1]) : null;
+}
+function isInitialUnlockedChap(root, stem) {
+  return root === "consama" && CS_ZAIRI_INITIAL_SET.has(stem);
+}
+function getChapUnlockState(root, stem, now = Date.now()) {
+  if (stem === "c00") return { unlocked: false, ready: false, pendingTomorrow: false };
+  const a = csActs.get(`${root}/${stem}`);
+  const unlockTs = a ? a.unlockTs : 0;
+  const lockTs = a ? a.lockTs : 0;
+  if (isInitialUnlockedChap(root, stem)) {
+    if (lockTs > unlockTs) return { unlocked: false, ready: false, pendingTomorrow: false };
+    return { unlocked: true, ready: true, pendingTomorrow: false };
+  }
+  if (!unlockTs || lockTs > unlockTs) return { unlocked: false, ready: false, pendingTomorrow: false };
+  const ready = daysBetween(now, unlockTs) >= 1;
+  return { unlocked: true, ready, pendingTomorrow: !ready };
+}
+function getChapCheckAct(root, stem) {
+  const a = csActs.get(`${root}/${stem}`);
+  const qstartTs = a ? a.qstartTs : 0;
+  const qdoneTs = a ? a.qdoneTs : 0;
+  const inProgress = qstartTs > 0 && qstartTs > qdoneTs;
+  const done = qdoneTs > 0 && qdoneTs >= qstartTs;
+  return { qstartTs, qdoneTs, inProgress, done };
+}
+function recordChapAct(root, stem, act) {
+  const key = `${root}/${stem}`;
+  if (!CS_VALID_CHAP_KEY.test(key)) return null;
+  const entry = { i: key, t: nextCsTs(), act };
+  appendCsEntries([entry], 1500);
+  return entry;
+}
+function syncIndexMetaFromDOM(box, root) {
+  const order = [];
+  const ab = {};
+  const cIds = {};
+  box.querySelectorAll("ul.idx li").forEach((li) => {
+    const a = li.querySelector("a");
+    if (!a) return;
+    const m = /^([A-Za-z0-9_-]+)\.html/.exec(a.getAttribute("href") || "");
+    if (!m) return;
+    const stem = m[1];
+    order.push(stem);
+    const rawAb = Number(li.dataset.ab);
+    if (Number.isFinite(rawAb) && rawAb >= 0) ab[stem] = rawAb;
+    const rawC = (li.dataset.cIds || "").trim();
+    if (rawC) cIds[stem] = rawC.split(",").map((s) => s.trim()).filter(Boolean);
+  });
+  if (order.length) {
+    csIndexMeta[root] = { order, ab, cIds };
+    csStore.set("kz.csIndexMeta", csIndexMeta);
+  }
+}
+async function ensureQuizChMapLoaded() {
+  if (csQuizChMap || csQuizChLoading) return;
+  csQuizChLoading = true;
+  try {
+    let text = null;
+    try {
+      const c = await caches.open("data");
+      const r = await c.match("questions.json");
+      if (r) text = await r.text();
+    } catch {}
+    if (!text && DEV) {
+      try {
+        const r = await fetch("dev/questions.json", { cache: "no-store" });
+        if (r.ok) text = await r.text();
+      } catch {}
+    }
+    if (text) {
+      const d = JSON.parse(text);
+      const map = new Map();
+      for (const q of (d.questions || [])) {
+        let set = map.get(q.ch);
+        if (!set) { set = new Set(); map.set(q.ch, set); }
+        set.add(q.id);
+      }
+      csQuizChMap = map;
+      if (curRoute && curRoute.root === "consama" && curRoute.relPath === "index.html") {
+        renderConsamaIndex($("#kmain"), curRoute);
+      }
+    }
+  } catch {}
+  finally { csQuizChLoading = false; }
+}
+function readQuizCheckProgress(chNum, sinceTs, now = Date.now()) {
+  const qSet = csQuizChMap ? csQuizChMap.get(chNum) : null;
+  const chapTotal = qSet ? qSet.size : null;
+  if (!sinceTs || chNum == null) return { chapTotal, chapDone: 0, todayDone: 0 };
+  let ttLogs = {};
+  try {
+    const v = JSON.parse(localStorage.getItem("tt.logs") || "{}");
+    if (v && typeof v === "object" && !Array.isArray(v)) ttLogs = v;
+  } catch {}
+  const d0 = dayStart(now);
+  const prefix = `${chNum}-`;
+  const chapSolved = new Set();
+  const todaySolved = new Set();
+  for (const arr of Object.values(ttLogs)) {
+    if (!Array.isArray(arr)) continue;
+    for (const x of arr) {
+      if (!x || x.m !== undefined || typeof x.i !== "string" || typeof x.t !== "number") continue;
+      if (x.t < sinceTs) continue;
+      const inChap = qSet ? qSet.has(x.i) : x.i.startsWith(prefix);
+      if (!inChap) continue;
+      chapSolved.add(x.i);
+      if (dayStart(x.t) === d0) todaySolved.add(x.i);
+    }
+  }
+  return { chapTotal, chapDone: chapSolved.size, todayDone: todaySolved.size };
+}
+function orderedStemsForRoot(root) {
+  const meta = csIndexMeta[root] || {};
+  const baseOrder = Array.isArray(meta.order) ? meta.order : [];
+  if (root !== "consama") return baseOrder.slice();
+  const set = new Set(baseOrder);
+  const out = [];
+  for (const s of CS_ZAIRI_INITIAL_QUEUE) if (!baseOrder.length || set.has(s)) out.push(s);
+  const used = new Set(out);
+  for (const s of baseOrder) if (!used.has(s)) out.push(s);
+  return out;
+}
+function getCsFlowState(root, now = Date.now()) {
+  const d = dayStart(now);
+  const quota = getCsQuotaState(root, now);
+  const meta = csIndexMeta[root] || {};
+  const abMap = meta.ab || {};
+  const prefix = root + "/";
+
+  // 苦手未定着（s===0 || lastHard）の期限到来数を算出
+  let weakDueCount = 0;
+  for (const key of quota.allDueOrdered) {
+    const st = csStats.get(key);
+    if (st && (st.s === 0 || st.lastHard)) weakDueCount++;
+  }
+  const brakeTriggered = weakDueCount > CS_BRAKE_WEAK_DUE || quota.overflowCount >= CS_BRAKE_OVERFLOW;
+  const brakeBypassed = csBrakeBypassDay[root] === d;
+  const brakeActive = brakeTriggered && !brakeBypassed;
+  const newGoal = brakeActive ? CS_NEW_GOAL_SLOW : CS_NEW_GOAL_BASE;
+
+  // 非C論点の章別集計（登録済数・s>=2数）と今日の新規登録数（firstTs ベース・C除外）
+  const abLearnedByChap = new Map();
+  const abS2ByChap = new Map();
+  let newTodayCount = 0;
+  for (const [key, st] of csStats.entries()) {
+    if (!key.startsWith(prefix) || !st.n) continue;
+    if (isCKey(key, st)) continue;
+    const stem = stemOfKey(key);
+    abLearnedByChap.set(stem, (abLearnedByChap.get(stem) || 0) + 1);
+    if ((st.s || 0) >= 2) abS2ByChap.set(stem, (abS2ByChap.get(stem) || 0) + 1);
+    if (st.firstTs && dayStart(st.firstTs) === d) newTodayCount++;
+  }
+
+  const order = orderedStemsForRoot(root);
+  let nextNew = null;
+  let hasValidChap = false;
+  let allChaptersRegistered = true;
+  let pendingUnlockCount = 0;
+  for (const stem of order) {
+    if (stem === "c00") continue;
+    const abTotal = Number(abMap[stem]) || 0;
+    if (abTotal <= 0) continue;
+    hasValidChap = true;
+    const abLearned = abLearnedByChap.get(stem) || 0;
+    if (abLearned < abTotal) allChaptersRegistered = false;
+    const u = getChapUnlockState(root, stem, now);
+    if (u.pendingTomorrow) pendingUnlockCount++;
+    if (!nextNew && u.ready && abLearned < abTotal) {
+      nextNew = { stem, abTotal, abLearned, abRem: abTotal - abLearned };
+    }
+  }
+  allChaptersRegistered = hasValidChap && allChaptersRegistered;
+
+  // 短答アプリ検算（財理のみ）：進行中章を最優先、次に発火条件（全A・B登録済＆s>=2 80%以上）達成章
+  const checkQueue = [];
+  if (root === "consama") {
+    for (const stem of order) {
+      if (CS_ZAIRI_NO_QUIZ.has(stem)) continue;
+      const chNum = stemToChNum(stem);
+      if (chNum == null) continue;
+      const abTotal = Number(abMap[stem]) || 0;
+      if (abTotal <= 0) continue;
+      const abLearned = abLearnedByChap.get(stem) || 0;
+      const abS2 = abS2ByChap.get(stem) || 0;
+      const ca = getChapCheckAct(root, stem);
+      if (ca.done) continue;
+      const eligible = abLearned >= abTotal && (abS2 / abTotal) >= CS_CHECK_RATIO;
+      if (!ca.inProgress && !eligible) continue;
+      const prog = readQuizCheckProgress(chNum, ca.inProgress ? ca.qstartTs : 0, now);
+      checkQueue.push({
+        stem, chNum, abTotal, abS2, inProgress: ca.inProgress, qstartTs: ca.qstartTs,
+        chapTotal: prog.chapTotal, chapDone: prog.chapDone, todayDone: prog.todayDone,
+      });
+    }
+    checkQueue.sort((a, b) => (a.inProgress === b.inProgress ? 0 : (a.inProgress ? -1 : 1)));
+  }
+
+  const checkDailyLimit = allChaptersRegistered ? CS_CHECK_LIMIT_BOOST : CS_CHECK_LIMIT_BASE;
+  const nextCheck = checkQueue.length ? checkQueue[0] : null;
+  return {
+    quota, weakDueCount, brakeTriggered, brakeActive, newGoal, newTodayCount,
+    abLearnedByChap, abS2ByChap, nextNew, allChaptersRegistered, pendingUnlockCount,
+    checkQueue, nextCheck, checkDailyLimit,
+  };
+}
+function findFirstUnseenABItemId(box, route) {
+  if (!box || !route) return "";
+  const items = box.querySelectorAll(".cs-item[id]");
+  for (const it of items) {
+    const mk = missKeyOf(route, it.id);
+    if (isCKey(mk, csStats.get(mk))) continue;
+    const st = csStats.get(mk);
+    if (!st || !st.n) return it.id;
+  }
+  return "";
+}
+function consumePendingQuizDone(root) {
+  if (root !== "consama") return;
+  try {
+    const stem = sessionStorage.getItem("kz.qdoneStem");
+    if (!stem) return;
+    sessionStorage.removeItem("kz.qdoneStem");
+    if (!/^c\d{2}$/.test(stem)) return;
+    const ca = getChapCheckAct(root, stem);
+    if (!ca.done) {
+      recordChapAct(root, stem, "qdone");
+      toast(`${stem.toUpperCase()} の検算完了を記録しました`);
+    }
+  } catch {}
+}
+
+// ---------- コンサマ目次ページ（直列3ステップ・自動進行パネル・章バッジ） ----------
 function readIndexChapLabels(box) {
   const labels = new Map();
   box.querySelectorAll("ul.idx li a").forEach((a) => {
@@ -1139,20 +1445,26 @@ function readIndexChapLabels(box) {
 function renderConsamaIndex(box, route) {
   if (!box) return;
   const root = route.root;
-  const quota = getCsQuotaState(root);
+  syncIndexMetaFromDOM(box, root);
+  consumePendingQuizDone(root);
+  if (root === "consama") ensureQuizChMapLoaded();
+
+  const now = Date.now();
+  const flow = getCsFlowState(root, now);
+  const quota = flow.quota;
   const labels = readIndexChapLabels(box);
 
-  box.querySelectorAll(".cs-review-panel, .cs-idx-badges").forEach((el) => el.remove());
+  box.querySelectorAll(".cs-review-panel, .cs-idx-badges, .cs-idx-unlock").forEach((el) => el.remove());
 
   const panel = document.createElement("section");
   panel.className = "cs-review-panel gen";
-  panel.setAttribute("aria-label", "今日の復習");
+  panel.setAttribute("aria-label", "今日の進め方");
 
   const head = document.createElement("div");
   head.className = "cs-rp-head";
   const title = document.createElement("span");
   title.className = "cs-rp-title";
-  title.textContent = "🎯 今日の復習";
+  title.textContent = "🎯 今日の進め方";
 
   const controls = document.createElement("span");
   controls.className = "cs-rp-controls";
@@ -1188,68 +1500,253 @@ function renderConsamaIndex(box, route) {
   head.append(title, controls);
   panel.appendChild(head);
 
-  if (quota.learnedCount === 0) {
-    const p = document.createElement("p");
-    p.className = "cs-rp-empty";
-    p.textContent = "まだ復習登録された論点はありません。下の目次から学習済みの章を開き、節末の「この節を完了」または各論点の「×」を押すと自動で復習スケジュールへ乗ります。";
-    panel.appendChild(p);
-  } else if (quota.remainingSet.size > 0) {
+  const step1Pending = quota.remainingSet.size > 0;
+  const step2TargetExists = !!flow.nextNew;
+  const step2Done = flow.newTodayCount >= flow.newGoal;
+  const step2Pending = !step2Done && step2TargetExists;
+
+  // --- Step 1：今日の復習（交互出題） ---
+  const s1 = document.createElement("div");
+  s1.className = "cs-step" + (step1Pending ? " is-active" : " is-done");
+  if (step1Pending) {
     const sum = document.createElement("p");
     sum.className = "cs-rp-sum";
-    sum.textContent = `残り ${quota.remainingSet.size} / ${quota.quotaList.length} 論点` + (quota.overflowCount > 0 ? `（ほか期限到来 +${quota.overflowCount}）` : "");
-    panel.appendChild(sum);
+    sum.textContent = `① 復習：残り ${quota.remainingSet.size} / ${quota.quotaList.length} 論点` + (quota.overflowCount > 0 ? `（ほか期限到来 +${quota.overflowCount}）` : "");
+    s1.appendChild(sum);
 
-    const first = quota.sortedChaps[0];
-    if (first) {
-      const startBtn = document.createElement("button");
-      startBtn.type = "button";
-      startBtn.className = "cs-rp-start";
-      startBtn.textContent = `▶ 今日の復習を始める（交互出題・残り${quota.remainingSet.size}）`;
-      startBtn.onclick = () => {
-        location.hash = `${root}/review`;
-      };
-      panel.appendChild(startBtn);
+    const startBtn = document.createElement("button");
+    startBtn.type = "button";
+    startBtn.className = "cs-rp-start";
+    startBtn.textContent = `▶ ① 今日の復習を始める（交互出題・残り${quota.remainingSet.size}）`;
+    startBtn.onclick = () => { location.hash = `${root}/review`; };
+    s1.appendChild(startBtn);
+
+    if (quota.sortedChaps.length) {
+      const det = document.createElement("details");
+      det.className = "cs-rp-details";
+      const sm = document.createElement("summary");
+      sm.textContent = `章ごとの内訳（${quota.sortedChaps.length}章）`;
+      det.appendChild(sm);
+      const list = document.createElement("ul");
+      list.className = "cs-rp-list";
+      quota.sortedChaps.forEach((ch) => {
+        const li = document.createElement("li");
+        const a = document.createElement("button");
+        a.type = "button";
+        a.className = "cs-rp-chap";
+        const name = document.createElement("span");
+        name.className = "cs-rp-chap-name";
+        name.textContent = labels.get(ch.stem) || ch.stem;
+        const cnt = document.createElement("span");
+        cnt.className = "cs-rp-chap-cnt";
+        cnt.textContent = `今日 ${ch.count}`;
+        a.append(name, cnt);
+        a.onclick = () => {
+          try { sessionStorage.setItem("kz.startDue", "1"); } catch {}
+          location.hash = `${root}/${ch.stem}`;
+        };
+        li.appendChild(a);
+        list.appendChild(li);
+      });
+      det.appendChild(list);
+      s1.appendChild(det);
     }
-
-    const list = document.createElement("ul");
-    list.className = "cs-rp-list";
-    quota.sortedChaps.forEach((ch) => {
-      const li = document.createElement("li");
-      const a = document.createElement("button");
-      a.type = "button";
-      a.className = "cs-rp-chap";
-      const name = document.createElement("span");
-      name.className = "cs-rp-chap-name";
-      name.textContent = labels.get(ch.stem) || ch.stem;
-      const cnt = document.createElement("span");
-      cnt.className = "cs-rp-chap-cnt";
-      cnt.textContent = `今日 ${ch.count}`;
-      a.append(name, cnt);
-      a.onclick = () => {
-        try { sessionStorage.setItem("kz.startDue", "1"); } catch {}
-        location.hash = `${root}/${ch.stem}`;
-      };
-      li.appendChild(a);
-      list.appendChild(li);
-    });
-    panel.appendChild(list);
   } else {
-    const done = document.createElement("p");
-    done.className = "cs-rp-done";
-    done.textContent = `🎉 今日の復習は完了しました（本日処理 ${quota.doneTodayCount} 論点）`;
-    panel.appendChild(done);
+    const doneRow = document.createElement("div");
+    doneRow.className = "cs-step-done-row";
+    const done = document.createElement("span");
+    done.textContent = quota.learnedCount > 0
+      ? `✓ ① 今日の復習は完了（本日 ${quota.doneTodayCount} 論点）`
+      : "✓ ① 今日の復習なし（まだ登録論点がありません）";
+    doneRow.appendChild(done);
     if (quota.overflowCount > 0) {
       const moreBtn = document.createElement("button");
       moreBtn.type = "button";
-      moreBtn.className = "cs-rp-more";
-      moreBtn.textContent = `さらに10論点続ける（ほか期限到来 +${quota.overflowCount}）`;
+      moreBtn.className = "cs-step-subbtn";
+      moreBtn.textContent = `+10論点追加（残+${quota.overflowCount}）`;
       moreBtn.onclick = () => {
         csExtraCap[root] = (csExtraCap[root] || 0) + 10;
         csQuotaCache = {};
         renderConsamaIndex(box, route);
       };
-      panel.appendChild(moreBtn);
+      doneRow.appendChild(moreBtn);
     }
+    s1.appendChild(doneRow);
+  }
+  panel.appendChild(s1);
+
+  // --- Step 2：今日の新規投入 ---
+  const s2 = document.createElement("div");
+  const s2Active = !step1Pending && step2Pending;
+  s2.className = "cs-step" + (step1Pending ? " is-locked" : (s2Active ? " is-active" : " is-done"));
+  if (step1Pending) {
+    const lockP = document.createElement("p");
+    lockP.className = "cs-step-lock";
+    if (step2Done) lockP.textContent = `✓ ② 今日の新規は完了（${flow.newTodayCount} / ${flow.newGoal} 論点）`;
+    else if (flow.nextNew) lockP.textContent = `🔒 ② ①完了後に開始：新規 ${labels.get(flow.nextNew.stem) || flow.nextNew.stem}（目標 ${flow.newGoal}論点）`;
+    else lockP.textContent = "🔒 ② 対象の新規章なし";
+    s2.appendChild(lockP);
+  } else if (step2Done) {
+    const doneRow = document.createElement("div");
+    doneRow.className = "cs-step-done-row";
+    const sp = document.createElement("span");
+    sp.textContent = `✓ ② 今日の新規は完了（本日 ${flow.newTodayCount} / ${flow.newGoal} 論点）`;
+    doneRow.appendChild(sp);
+    if (flow.brakeActive) {
+      const ov = document.createElement("button");
+      ov.type = "button";
+      ov.className = "cs-step-subbtn";
+      ov.textContent = "12論点まで進める";
+      ov.onclick = () => { csBrakeBypassDay[root] = dayStart(Date.now()); renderConsamaIndex(box, route); };
+      doneRow.appendChild(ov);
+    }
+    s2.appendChild(doneRow);
+  } else if (flow.nextNew) {
+    const nn = flow.nextNew;
+    const chLabel = labels.get(nn.stem) || nn.stem;
+    const sum = document.createElement("p");
+    sum.className = "cs-rp-sum";
+    sum.textContent = `② 新規：本日 ${flow.newTodayCount} / ${flow.newGoal} 論点（この章あと ${nn.abRem} 論点）`;
+    s2.appendChild(sum);
+    if (flow.brakeActive) {
+      const note = document.createElement("div");
+      note.className = "cs-step-brake";
+      const sp = document.createElement("span");
+      sp.textContent = `復習滞留中のため目標を ${CS_NEW_GOAL_SLOW} 論点へ自動減速中`;
+      const ov = document.createElement("button");
+      ov.type = "button";
+      ov.className = "cs-step-subbtn";
+      ov.textContent = "12論点に戻す";
+      ov.onclick = () => { csBrakeBypassDay[root] = dayStart(Date.now()); renderConsamaIndex(box, route); };
+      note.append(sp, ov);
+      s2.appendChild(note);
+    }
+    const newBtn = document.createElement("button");
+    newBtn.type = "button";
+    newBtn.className = "cs-rp-start cs-rp-new";
+    newBtn.textContent = `➕ ② 今日の新規を始める：${chLabel}`;
+    newBtn.onclick = () => {
+      try { sessionStorage.setItem("kz.startNew", "1"); } catch {}
+      location.hash = `${root}/${nn.stem}`;
+    };
+    s2.appendChild(newBtn);
+  } else {
+    const emptyP = document.createElement("p");
+    emptyP.className = "cs-step-lock";
+    if (flow.allChaptersRegistered) {
+      emptyP.textContent = "✓ ② 全章のA・B論点が登録済みです";
+    } else if (flow.pendingUnlockCount > 0) {
+      emptyP.textContent = `✓ ② 本日の新規章なし（本日解放した ${flow.pendingUnlockCount} 章は明日から自動で出題されます）`;
+    } else {
+      emptyP.textContent = "② 新規待ちなし：講義・ノートを読み終えた章を下の目次で「解放」すると翌日から自動出題されます";
+    }
+    s2.appendChild(emptyP);
+  }
+  panel.appendChild(s2);
+
+  // --- Step 3：短答アプリ検算（財理のみ） ---
+  if (root === "consama") {
+    const nc = flow.nextCheck;
+    const s3 = document.createElement("div");
+    const lockedByPrior = step1Pending || step2Pending;
+    const todayCheckDone = nc && nc.todayDone >= flow.checkDailyLimit;
+    const chapCheckComplete = nc && nc.chapTotal != null && nc.chapTotal > 0 && nc.chapDone >= nc.chapTotal;
+    const s3Active = !lockedByPrior && !!nc && (!todayCheckDone || chapCheckComplete);
+    s3.className = "cs-step" + (lockedByPrior ? " is-locked" : (s3Active ? " is-active" : " is-done"));
+
+    if (lockedByPrior) {
+      const lockP = document.createElement("p");
+      lockP.className = "cs-step-lock";
+      if (nc) {
+        const chLabel = labels.get(nc.stem) || nc.stem;
+        lockP.textContent = `🔒 ③ ①②完了後に開始：短答アプリ検算 ${chLabel}（目安 ${flow.checkDailyLimit}問）`;
+      } else {
+        lockP.textContent = "🔒 ③ 短答アプリ検算待ちなし（章のA・B 80%が s>=2 到達で自動出現）";
+      }
+      s3.appendChild(lockP);
+    } else if (!nc) {
+      const doneP = document.createElement("p");
+      doneP.className = "cs-step-lock";
+      doneP.textContent = "✓ ③ 検算待ちの章はありません（定着した章から自動で出現します）";
+      s3.appendChild(doneP);
+    } else {
+      const chLabel = labels.get(nc.stem) || nc.stem;
+      const progTxt = nc.chapTotal != null ? `${nc.chapDone}/${nc.chapTotal}問` : `${nc.chapDone}問済`;
+      if (chapCheckComplete) {
+        const sum = document.createElement("p");
+        sum.className = "cs-rp-sum";
+        sum.textContent = `③ 短答アプリ検算：${chLabel}（全${nc.chapTotal}問 解答済）`;
+        const finBtn = document.createElement("button");
+        finBtn.type = "button";
+        finBtn.className = "cs-rp-start cs-rp-ok";
+        finBtn.textContent = `✓ ③ ${chLabel} の検算完了を記録する`;
+        finBtn.onclick = () => {
+          recordChapAct(root, nc.stem, "qdone");
+          toast("検算完了を記録しました");
+          renderConsamaIndex(box, route);
+        };
+        s3.append(sum, finBtn);
+      } else if (todayCheckDone) {
+        const doneRow = document.createElement("div");
+        doneRow.className = "cs-step-done-row";
+        const sp = document.createElement("span");
+        sp.textContent = `✓ ③ 今日の検算は完了（本日 ${nc.todayDone}問・${chLabel} ${progTxt}）`;
+        const contBtn = document.createElement("button");
+        contBtn.type = "button";
+        contBtn.className = "cs-step-subbtn";
+        contBtn.textContent = "続けて解く";
+        contBtn.onclick = () => launchQuizCheck(root, nc, flow.checkDailyLimit);
+        const markBtn = document.createElement("button");
+        markBtn.type = "button";
+        markBtn.className = "cs-step-subbtn";
+        markBtn.textContent = "検算済にする";
+        markBtn.onclick = () => {
+          recordChapAct(root, nc.stem, "qdone");
+          toast("検算完了を記録しました");
+          renderConsamaIndex(box, route);
+        };
+        doneRow.append(sp, contBtn, markBtn);
+        s3.appendChild(doneRow);
+      } else {
+        const remToday = Math.max(1, flow.checkDailyLimit - nc.todayDone);
+        const sum = document.createElement("p");
+        sum.className = "cs-rp-sum";
+        sum.textContent = `③ 短答アプリ検算：${chLabel}（章進捗 ${progTxt}・今日あと ${remToday}問）`;
+        const chkBtn = document.createElement("button");
+        chkBtn.type = "button";
+        chkBtn.className = "cs-rp-start cs-rp-check";
+        chkBtn.textContent = `🔍 ③ 短答アプリ検算を始める（今日あと${remToday}問）`;
+        chkBtn.onclick = () => launchQuizCheck(root, nc, flow.checkDailyLimit);
+        const subRow = document.createElement("div");
+        subRow.className = "cs-step-subrow";
+        const queueHint = document.createElement("span");
+        queueHint.className = "cs-step-hint";
+        queueHint.textContent = flow.checkQueue.length > 1 ? `ほか検算待ち ${flow.checkQueue.length - 1} 章` : "時間がない日は②までで終了してOK";
+        const markBtn = document.createElement("button");
+        markBtn.type = "button";
+        markBtn.className = "cs-step-subbtn";
+        markBtn.textContent = "✓ 検算済にする";
+        markBtn.title = "別端末で完了した場合などに手動で完了にします";
+        markBtn.onclick = () => {
+          recordChapAct(root, nc.stem, "qdone");
+          toast("検算完了を記録しました");
+          renderConsamaIndex(box, route);
+        };
+        subRow.append(queueHint, markBtn);
+        s3.append(sum, chkBtn, subRow);
+      }
+    }
+    panel.appendChild(s3);
+  }
+
+  // 全ステップ完了バナー
+  const ncDonePendingRecord = flow.nextCheck && flow.nextCheck.chapTotal != null && flow.nextCheck.chapTotal > 0 && flow.nextCheck.chapDone >= flow.nextCheck.chapTotal;
+  const allDoneToday = !step1Pending && !step2Pending && (root !== "consama" || !flow.nextCheck || (flow.nextCheck.todayDone >= flow.checkDailyLimit && !ncDonePendingRecord));
+  if (allDoneToday && (quota.doneTodayCount > 0 || flow.newTodayCount > 0 || (flow.nextCheck && flow.nextCheck.todayDone > 0))) {
+    const fin = document.createElement("p");
+    fin.className = "cs-rp-alldone";
+    fin.textContent = "🎉 今日のタスクはすべて完了しました！";
+    panel.appendChild(fin);
   }
 
   const nav = box.querySelector("nav.cs-root-nav");
@@ -1260,7 +1757,7 @@ function renderConsamaIndex(box, route) {
     else box.prepend(panel);
   }
 
-  // 各章行へバッジ追加
+  // 各章行へバッジ＆1タップ解放トグルを追加
   box.querySelectorAll("ul.idx li").forEach((li) => {
     const a = li.querySelector("a");
     if (!a) return;
@@ -1269,8 +1766,11 @@ function renderConsamaIndex(box, route) {
     const stem = m[1];
     const dueInfo = quota.remainingByChap.get(stem);
     const dueCnt = dueInfo ? dueInfo.count : 0;
-    const learnedCnt = quota.learnedByChap.get(stem) || 0;
-    if (!dueCnt && !learnedCnt) return;
+    const abLearned = flow.abLearnedByChap.get(stem) || 0;
+    const abTotal = Number(li.dataset.ab) || 0;
+    const ca = root === "consama" ? getChapCheckAct(root, stem) : { done: false };
+    const u = getChapUnlockState(root, stem, now);
+
     const wrap = document.createElement("span");
     wrap.className = "cs-idx-badges gen";
     if (dueCnt > 0) {
@@ -1279,16 +1779,53 @@ function renderConsamaIndex(box, route) {
       b.textContent = `今日 ${dueCnt}`;
       wrap.appendChild(b);
     }
-    if (learnedCnt > 0) {
+    if (abLearned > 0) {
       const b = document.createElement("span");
       b.className = "cs-idx-learned";
-      b.textContent = `済 ${learnedCnt}`;
+      b.textContent = abTotal > 0 ? `${abLearned}/${abTotal}` : `済 ${abLearned}`;
       wrap.appendChild(b);
     }
-    const cntEl = li.querySelector(".cnt");
-    if (cntEl) cntEl.before(wrap);
-    else li.appendChild(wrap);
+    if (ca.done) {
+      const b = document.createElement("span");
+      b.className = "cs-idx-qdone";
+      b.textContent = "検算済";
+      wrap.appendChild(b);
+    }
+    if (stem !== "c00" && abTotal > 0 && abLearned < abTotal && !isInitialUnlockedChap(root, stem)) {
+      const ub = document.createElement("button");
+      ub.type = "button";
+      ub.className = "cs-idx-unlock gen" + (u.unlocked ? " on" : "");
+      ub.textContent = u.pendingTomorrow ? "明日から" : (u.unlocked ? "解放済" : "解放");
+      ub.title = u.unlocked ? "タップで未習に戻す" : "講義・ノート読了後にタップ（翌日から自動出題）";
+      ub.onclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (u.unlocked) {
+          recordChapAct(root, stem, "lock");
+          toast("未習に戻しました");
+        } else {
+          recordChapAct(root, stem, "unlock");
+          toast("解放しました（明日から自動で②新規に出ます）", 2200);
+        }
+        renderConsamaIndex(box, route);
+      };
+      wrap.appendChild(ub);
+    }
+
+    if (wrap.childElementCount > 0) {
+      const cntEl = li.querySelector(".cnt");
+      if (cntEl) cntEl.before(wrap);
+      else li.appendChild(wrap);
+    }
   });
+}
+function launchQuizCheck(root, nc, dailyLimit) {
+  let since = nc.inProgress ? nc.qstartTs : 0;
+  if (!since) {
+    const entry = recordChapAct(root, nc.stem, "qstart");
+    since = entry ? entry.t : Date.now();
+  }
+  location.href = `./#check=${nc.chNum}&since=${since}&limit=${dailyLimit}`;
 }
 
 // ---------- 交互出題・自動漸減・同セッション再確認（#consama/review） ----------
@@ -1956,12 +2493,14 @@ function renderConsamaChapter(box, route) {
     box.appendChild(bar);
   }
 
-  // 4. 「今日のみ」フィルタ専用の上部完了バナー＆末尾一括完了バー
+  // 4. 「今日のみ」フィルタ専用の上部完了バナー・新規進捗バナー＆末尾一括完了バー
   const dueBanner = document.createElement("div");
   dueBanner.className = "cs-due-banner gen cs-hidden";
+  const newBanner = document.createElement("div");
+  newBanner.className = "cs-new-banner gen cs-hidden";
   const h1 = box.querySelector("h1");
-  if (h1) h1.after(dueBanner);
-  else box.prepend(dueBanner);
+  if (h1) h1.after(dueBanner, newBanner);
+  else box.prepend(dueBanner, newBanner);
 
   const dueBar = document.createElement("div");
   dueBar.className = "cs-due-done-bar gen cs-hidden";
@@ -2218,6 +2757,60 @@ function applyCsState() {
     } else {
       dueBanner.classList.add("cs-hidden");
       dueBanner.textContent = "";
+    }
+  }
+
+  // 章上部：今日の新規進捗バー＆未習解放トグル更新
+  const newBanner = box.querySelector(".cs-new-banner");
+  if (newBanner) {
+    const stem = curRoute.relPath.replace(/\.html$/, "");
+    const flow = getCsFlowState(curRoute.root, now);
+    let unseenAB = 0;
+    items.forEach((it) => {
+      const mk = missKeyOf(curRoute, it.id);
+      if (isCKey(mk, csStats.get(mk))) return;
+      const st = csStats.get(mk);
+      if (!st || !st.n) unseenAB++;
+    });
+    const u = getChapUnlockState(curRoute.root, stem, now);
+    const showNewBar = csFilter !== "due" && stem !== "c00" && (unseenAB > 0 || flow.newTodayCount > 0);
+    if (showNewBar) {
+      newBanner.classList.remove("cs-hidden");
+      newBanner.textContent = "";
+      const reached = flow.newTodayCount >= flow.newGoal;
+      newBanner.classList.toggle("is-done", reached);
+      const sp = document.createElement("span");
+      if (reached) {
+        sp.textContent = `🎉 今日の新規目標（${flow.newTodayCount}/${flow.newGoal}論点）達成！` + (unseenAB > 0 ? `（この章の未登録あと${unseenAB}）` : "");
+      } else {
+        sp.textContent = `今日の新規：${flow.newTodayCount} / ${flow.newGoal} 論点` + (unseenAB > 0 ? `（この章の未登録あと${unseenAB}）` : "（この章は全A・B登録済）");
+      }
+      newBanner.appendChild(sp);
+      const actWrap = document.createElement("span");
+      actWrap.className = "cs-new-banner-actions";
+      if (!isInitialUnlockedChap(curRoute.root, stem) && unseenAB > 0) {
+        const ub = document.createElement("button");
+        ub.type = "button";
+        ub.textContent = u.unlocked ? (u.pendingTomorrow ? "明日から自動出題 ✓" : "解放済 ✓") : "学習済にする（明日から自動出題）";
+        ub.onclick = () => {
+          recordChapAct(curRoute.root, stem, u.unlocked ? "lock" : "unlock");
+          toast(u.unlocked ? "未習に戻しました" : "解放しました（明日から自動で②新規に出ます）", 2000);
+          applyCsState();
+        };
+        actWrap.appendChild(ub);
+      }
+      if (reached || unseenAB === 0) {
+        const home = document.createElement("button");
+        home.type = "button";
+        home.className = "is-primary";
+        home.textContent = "目次へ戻る";
+        home.onclick = () => { location.hash = curRoute.root; };
+        actWrap.appendChild(home);
+      }
+      if (actWrap.childElementCount > 0) newBanner.appendChild(actWrap);
+    } else {
+      newBanner.classList.add("cs-hidden");
+      newBanner.textContent = "";
     }
   }
 
