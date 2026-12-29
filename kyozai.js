@@ -122,6 +122,8 @@ const nextCsTs = () => { const n = Date.now(); lastCsTs = n > lastCsTs ? n : las
 const stemOfKey = (key) => { const s = key.indexOf("/"); const h = key.indexOf("#"); return s >= 0 && h > s ? key.slice(s + 1, h) : ""; };
 
 let curRoute = null;     // { root, relPath, anchor }
+let showGen = 0;         // 非同期遷移の世代カウンタ（古い読み込み完了による上書き防止）
+const rootDefaultTitle = (root) => (root === "consama" ? "財理コンサマ" : root === "consama_kigyo" ? "企業法コンサマ" : "財計の教材");
 let imgURLs = [];
 let target = "";         // 飛んだ先。図が後から読み込まれて位置がずれたら、読み手が動かすまで合わせ直す
 let notionLinks = null;  // 財計用 notion_links.json
@@ -1089,11 +1091,13 @@ async function ensureStyle(root) {
 
 // ---------- 表示メイン ----------
 async function show() {
+  const gen = ++showGen;
   ensureChrome();
   const route = parseHash();
   const isCs = isConsamaRoot(route.root);
   const isCsReview = isCs && route.relPath === "__review__";
   const isCsChapter = isCs && route.relPath !== "index.html" && !isCsReview;
+  const isZaikeiIndex = route.root === "zaikei" && route.relPath === "index.html";
 
   // 短答アプリからの逆引き着地時：即座に読める状態へ強制解除
   let fromQuizJump = false;
@@ -1129,61 +1133,91 @@ async function show() {
 
   msg("");
   await ensureStyle(route.root);
+  if (gen !== showGen) return;
+  document.body.classList.toggle("is-zaikei-index", isZaikeiIndex);
 
   if (isCsReview) {
     curRoute = route;
     $("#ktoc").style.visibility = "hidden";
+    if (csbarEl) csbarEl.classList.remove("on");
     const subj = route.root === "consama_kigyo" ? "企業法" : "財理";
     $("#ktitle").textContent = `今日の復習（${subj}）`;
     document.title = `今日の復習（${subj}）`;
-    await startConsamaReview(route);
+    await startConsamaReview(route, gen);
     return;
   }
 
   if (routeKeyOf(route) !== routeKeyOf(curRoute)) {
+    curRoute = null;
+    $("#ktoc").style.visibility = "hidden";
+    if (csbarEl) csbarEl.classList.remove("on");
     $("#kmain").innerHTML = '<p class="kmute">読み込み中…</p>';
     let text;
     try { text = await getText(route.root, route.relPath); }
     catch (e) {
+      if (gen !== showGen) return;
       curRoute = null;
+      $("#ktoc").style.visibility = "hidden";
+      const fallbackTitle = rootDefaultTitle(route.root);
+      $("#ktitle").textContent = fallbackTitle;
+      document.title = fallbackTitle;
       $("#kmain").innerHTML = "";
       if (csbarEl) csbarEl.classList.remove("on");
       if (token() || DEV) { msg(`読み込めませんでした（${e.message}）。通信の状態を確かめてください。`); return; }
       askToken();
       return;
     }
+    if (gen !== showGen) return;
     curRoute = route;
     render(text, route);
     if (isCsChapter) {
       loadConsamaNoteLinks(route);
       refreshIfChanged(route.root, route.relPath, "note_links.json").then(async ({ htmlChanged, noteChanged }) => {
-        if (routeKeyOf(curRoute) !== routeKeyOf(route)) return;
+        if (gen !== showGen || routeKeyOf(curRoute) !== routeKeyOf(route)) return;
         if (htmlChanged) {
-          const prevY = window.scrollY;
-          const t = await getText(route.root, route.relPath);
-          if (routeKeyOf(curRoute) !== routeKeyOf(route)) return;
-          render(t, route);
-          injectConsamaNoteLinks($("#kmain"), route);
-          if (target) jump(parseHash().anchor, false, false, true);
-          else window.scrollTo(0, prevY);
-          toast("新しい版にしました");
+          try {
+            const t = await getText(route.root, route.relPath);
+            if (gen !== showGen || routeKeyOf(curRoute) !== routeKeyOf(route)) return;
+            const prevY = window.scrollY;
+            render(t, route);
+            injectConsamaNoteLinks($("#kmain"), route);
+            if (target) jump(parseHash().anchor, false, false, true);
+            else window.scrollTo(0, prevY);
+            toast("新しい版にしました");
+          } catch {}
         } else if (noteChanged) {
           try {
             csNoteLinks[route.root] = JSON.parse(await getText(route.root, "note_links.json", "application/json; charset=utf-8"));
+            if (gen !== showGen || routeKeyOf(curRoute) !== routeKeyOf(route)) return;
             injectConsamaNoteLinks($("#kmain"), route);
           } catch {}
         }
       });
+    } else if (isCs) {
+      refreshIfChanged(route.root, route.relPath).then(async ({ htmlChanged }) => {
+        if (!htmlChanged || gen !== showGen || routeKeyOf(curRoute) !== routeKeyOf(route)) return;
+        try {
+          const t = await getText(route.root, route.relPath);
+          if (gen !== showGen || routeKeyOf(curRoute) !== routeKeyOf(route)) return;
+          const prevY = window.scrollY;
+          render(t, route);
+          window.scrollTo(0, prevY);
+          toast("新しい版にしました");
+        } catch {}
+      });
     } else if (route.root === "zaikei") {
       loadNotionLinks(route);
       refreshIfChanged(route.root, route.relPath).then(async ({ htmlChanged }) => {
-        if (htmlChanged && routeKeyOf(curRoute) === routeKeyOf(route)) {
+        if (!htmlChanged || gen !== showGen || routeKeyOf(curRoute) !== routeKeyOf(route)) return;
+        try {
           const t = await getText(route.root, route.relPath);
-          if (routeKeyOf(curRoute) !== routeKeyOf(route)) return;
+          if (gen !== showGen || routeKeyOf(curRoute) !== routeKeyOf(route)) return;
+          const prevY = window.scrollY;
           render(t, route);
-          jump(parseHash().anchor, false);
+          if (parseHash().anchor) jump(parseHash().anchor, false);
+          else window.scrollTo(0, prevY);
           toast("新しい版にしました");
-        }
+        } catch {}
       });
     }
   } else if (fromQuizJump && isCsChapter) {
@@ -1195,12 +1229,14 @@ async function show() {
     anchorToJump = findFirstUnseenABItemId($("#kmain"), route);
   }
   jump(anchorToJump, true, false, isCsChapter);
-  setTimeout(() => { if (target) jump(target, false, true, false); }, 300);
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (target) jump(target, false, true, false); });
+  setTimeout(() => { if (gen === showGen && target) jump(target, false, true, false); }, 300);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (gen === showGen && target) jump(target, false, true, false); });
 }
 
 function askToken() {
+  $("#ktoc").style.visibility = "hidden";
   $("#ktitle").textContent = "教材";
+  document.title = "教材";
   $("#kmain").innerHTML = `<div class="ktok"><p>この画面では、まだトークンが入っていません。短答アプリで使っている GitHub のトークン（account_general だけに絞ったもの）を貼り付けてください。この端末のこのアプリの中だけに保存されます。</p>
     <input id="ktok" type="password" autocomplete="off" placeholder="github_pat_…">
     <button id="ktoksave" class="kbtn" type="button">保存して開く</button></div>`;
@@ -1258,6 +1294,27 @@ function render(text, route) {
     return;
   }
   if (!isZaikei) return;
+
+  // 財計目次ページにも教材切替バーを動的注入（既存HTML非破壊・コンサマへの復帰導線）
+  if (route.relPath === "index.html" && !box.querySelector("nav.cs-root-nav")) {
+    const navEl = document.createElement("nav");
+    navEl.className = "cs-root-nav gen";
+    navEl.setAttribute("aria-label", "教材切替");
+    [
+      ["../consama/index.html", "財理コンサマ", false],
+      ["../consama_kigyo/index.html", "企業法コンサマ", false],
+      ["../zaikei/index.html", "財計教材", true],
+    ].forEach(([href, label, on]) => {
+      const a = document.createElement("a");
+      a.href = href;
+      a.textContent = label;
+      if (on) a.className = "on";
+      navEl.appendChild(a);
+    });
+    const h1 = box.querySelector("h1");
+    if (h1) h1.after(navEl);
+    else box.prepend(navEl);
+  }
 
   // ---------- 以下、既存財計の描画処理（100%非破壊維持） ----------
   const isMondai = route.relPath.startsWith("contre/") || route.relPath.startsWith("kobetsu/");
@@ -2173,7 +2230,7 @@ function addAllBlkClasses(item) {
   });
 }
 
-async function startConsamaReview(route) {
+async function startConsamaReview(route, gen = showGen) {
   const box = $("#kmain");
   box.innerHTML = '<p class="kmute">今日の復習キューを読み込み中…</p>';
   const root = route.root;
@@ -2190,6 +2247,7 @@ async function startConsamaReview(route) {
       const parsed = JSON.parse(nlText);
       csNoteLinks[root] = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     } catch { csNoteLinks[root] = {}; }
+    if (gen !== showGen) return;
   }
 
   const quota = getCsQuotaState(root);
@@ -2216,6 +2274,7 @@ async function startConsamaReview(route) {
       failedStems.add(stem);
     }
   }));
+  if (gen !== showGen) return;
   csRevSkippedChaps = failedStems.size;
 
   // 未取得章があった場合、キャッシュ済みの次順位期限到来分で不足枠を補充
@@ -2229,9 +2288,11 @@ async function startConsamaReview(route) {
       if (failedStems.has(st)) continue;
       if (!chapDocs.has(st)) {
         const hit = await fromCache(cacheKeyOf(root, `${st}.html`));
+        if (gen !== showGen) return;
         if (!hit) continue;
         try {
           const doc = new DOMParser().parseFromString(await hit.text(), "text/html");
+          if (gen !== showGen) return;
           extractDocImps(root, st, doc);
           chapDocs.set(st, doc);
         } catch { continue; }
@@ -2240,6 +2301,7 @@ async function startConsamaReview(route) {
       used.add(cand);
     }
   }
+  if (gen !== showGen) return;
 
   // スタイル重複排除収集（ハッシュ単位）
   const seenStyleHash = new Set();
@@ -3586,7 +3648,20 @@ document.addEventListener("click", (ev) => {
 });
 
 $("#khome").onclick = () => {
-  location.hash = (curRoute && isConsamaRoot(curRoute.root)) ? curRoute.root : "";
+  const parsed = parseHash();
+  const activeRoot = (curRoute && curRoute.root) || parsed.root;
+  const targetHash = isConsamaRoot(activeRoot) ? activeRoot : "";
+  const curHash = location.hash.replace(/^#/, "");
+  if (curRoute && curRoute.root === activeRoot && curRoute.relPath === "index.html") {
+    if (curHash !== targetHash) location.hash = targetHash;
+    else window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  if (curHash === targetHash) {
+    show();
+    return;
+  }
+  location.hash = targetHash;
 };
 $("#ktoc").onclick = () => {
   const nav = $("#kmain nav.toc");

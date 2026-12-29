@@ -7,11 +7,12 @@ body { -webkit-text-size-adjust: 100%; padding-bottom: env(safe-area-inset-botto
   padding: calc(env(safe-area-inset-top) + 6px) 8px 6px; background: var(--kbg); color: var(--kink);
   border-bottom: 1px solid var(--kline); font-family: -apple-system, "Hiragino Sans", sans-serif; }
 #ktitle { flex: 1; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.kbtn { background: none; border: 1px solid var(--kline); border-radius: 8px; color: inherit; font: inherit; font-size: 14px;
-  padding: 4px 10px; min-height: 36px; cursor: pointer; -webkit-tap-highlight-color: transparent; white-space: nowrap; }
-#khome { font-size: 18px; }
-#kback { display: none; font-size: 13px; padding: 4px 8px; }
-body.is-consama #kback { display: inline-flex; align-items: center; }
+.kbtn { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box;
+  background: none; border: 1px solid var(--kline); border-radius: 8px; color: inherit; font: inherit; font-size: 14px; line-height: 1;
+  padding: 0 10px; height: 36px; min-height: 36px; cursor: pointer; -webkit-tap-highlight-color: transparent; white-space: nowrap; }
+#khome { font-size: 18px; min-width: 38px; }
+#kback { display: none; font-size: 13px; padding: 0 8px; }
+body.is-consama #kback, body.is-zaikei-index #kback { display: inline-flex; }
 #kmsg { display: none; margin: 12px 16px; padding: 10px 12px; border-radius: 8px; background: #fbe9e7; color: #7a2520;
   font-family: -apple-system, "Hiragino Sans", sans-serif; font-size: 15px; }
 .kmute { color: var(--kmuted); }
@@ -137,9 +138,9 @@ body.is-consama #kmain ul.idx { list-style: none; padding: 0; margin: 0; }
 body.is-consama #kmain ul.idx li { padding: .55em 0; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: baseline; gap: .8em; }
 body.is-consama #kmain ul.idx a { color: var(--fg); text-decoration: none; flex: 1; min-width: 0; }
 body.is-consama #kmain ul.idx .cnt { color: var(--kmuted); font-size: .8em; white-space: nowrap; }
-body.is-consama #kmain nav.cs-root-nav { display: flex; gap: 6px; margin: 0 0 12px; flex-wrap: wrap; }
-body.is-consama #kmain nav.cs-root-nav a { flex: 1 1 auto; text-align: center; padding: 6px 8px; border: 1px solid var(--kline); border-radius: 8px; color: var(--fg); text-decoration: none; font-size: 13px; background: var(--kbg); }
-body.is-consama #kmain nav.cs-root-nav a.on { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 700; }
+#kmain nav.cs-root-nav { display: flex; gap: 6px; margin: 0 0 12px; flex-wrap: wrap; font-family: -apple-system, "Hiragino Sans", sans-serif; }
+#kmain nav.cs-root-nav a { flex: 1 1 auto; text-align: center; padding: 6px 8px; border: 1px solid var(--kline); border-radius: 8px; color: var(--fg, var(--kink)); text-decoration: none; font-size: 13px; background: var(--kbg); }
+#kmain nav.cs-root-nav a.on { background: var(--fg, var(--kink)); color: var(--bg, var(--kbg)); border-color: var(--fg, var(--kink)); font-weight: 700; }
 
 /* 未掲載A・B補完枠（原本と一目で識別） */
 body.is-consama #kmain aside.cs-gap { margin: .65em 0; padding: 8px 10px; border: 1px dashed var(--cs-gap-line); border-left: 4px solid var(--cs-gap-line); background: var(--cs-gap-bg); border-radius: 4px; }
