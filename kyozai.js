@@ -55,6 +55,8 @@ const CS_BRAKE_OVERFLOW = 25;
 const CS_CHECK_RATIO = 0.8;
 const CS_CHECK_LIMIT_BASE = 20;
 const CS_CHECK_LIMIT_BOOST = 30;
+const CS_SEED_SCORE_TODAY = 0.95;
+const CS_SEED_SCORE_MAX = 1.45;
 const normImp = (c) => (c === "Ａ" || c === "A" ? "A" : c === "Ｃ" || c === "C" ? "C" : c === "Ｂ" || c === "B" ? "B" : null);
 
 const csStore = {
@@ -88,6 +90,10 @@ let csDailyCap = (() => {
 })();
 let csIndexMeta = (() => {
   const v = csStore.get("kz.csIndexMeta", {});
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+})();
+let csSecMeta = (() => {
+  const v = csStore.get("kz.csSecMeta", {});
   return v && typeof v === "object" && !Array.isArray(v) ? v : {};
 })();
 let csHideCtx = (() => {
@@ -134,6 +140,9 @@ let csExtraCap = {};     // root → extra items added today
 let csBrakeBypassDay = {}; // root → dayStart(now) when manual override active
 let csQuizChMap = null;  // Map<chNum, Set<qid>> from tantou-app questions.json cache (read-only)
 let csQuizChLoading = false;
+let csSeedBusy = false;
+let csSeedFetchGen = 0;
+let csSeedFailedStems = new Set();
 let csLastDay = dayStart(Date.now());
 let csSyncing = false;
 let csSyncTimer = null;
@@ -269,6 +278,41 @@ function extractItemImp(itemEl, secImp = null, chImp = null) {
   if (bm) return normImp(bm[1]) || "B";
   return secImp || chImp || "B";
 }
+function isEmptyMemoItem(itemEl) {
+  if (!itemEl) return false;
+  if (itemEl.querySelector(".mask, .mask-cell, table, figure, ul, ol")) return false;
+  const headEl = itemEl.querySelector(":scope > .item-head .item-head-text");
+  const headTxt = (headEl ? headEl.textContent : "").replace(/\s+/g, "").trim();
+  if (!/^【(?:ＭＥＭＯ|MEMO)】$/i.test(headTxt)) return false;
+  const clone = itemEl.cloneNode(true);
+  clone.querySelectorAll(".item-head, .pg, .gen").forEach((el) => el.remove());
+  return (clone.textContent || "").replace(/\s+/g, "").trim() === "";
+}
+function extractDocSections(root, stem, doc) {
+  extractDocImps(root, stem, doc);
+  const secs = [];
+  doc.querySelectorAll("section.cs-sec[id]").forEach((secEl) => {
+    const h2 = secEl.querySelector(":scope > h2");
+    const badgeEl = h2 && h2.querySelector(".sec-badge");
+    const titleEl = h2 && h2.querySelector(".sec-title-text");
+    const secTitle = h2
+      ? `${badgeEl ? badgeEl.textContent.trim() + " " : ""}${titleEl ? titleEl.textContent.trim() : h2.textContent.trim()}`.replace(/〔[ＡＢＣABC]〕/g, "").trim()
+      : secEl.id;
+    const items = [];
+    secEl.querySelectorAll(".cs-item[id]").forEach((itemEl) => {
+      const key = `${root}/${stem}#${itemEl.id}`;
+      const imp = getItemImp(key);
+      if (imp === "C" || isCItem(root, stem, itemEl.id)) return;
+      if (isEmptyMemoItem(itemEl)) return;
+      items.push({ id: itemEl.id, imp });
+    });
+    if (items.length) secs.push({ id: secEl.id, title: secTitle, items });
+  });
+  const cacheKey = `${root}/${stem}`;
+  csSecMeta[cacheKey] = secs;
+  csStore.set("kz.csSecMeta", csSecMeta);
+  return secs;
+}
 function extractDocImps(root, stem, doc) {
   let dirty = false;
   const h1 = doc.querySelector("h1");
@@ -346,7 +390,7 @@ function buildCsStats(until = Infinity) {
       if (!canceled.has(`${x.i}|${x.t}`)) actEvents.push(x);
       continue;
     }
-    if (x.r !== 0 && x.r !== 1 && x.r !== 2) continue;
+    if (x.r !== 0 && x.r !== 1 && x.r !== 2 && x.r !== 3) continue;
     if (canceled.has(`${x.i}|${x.t}`)) continue;
     events.push(x);
   }
@@ -366,14 +410,23 @@ function buildCsStats(until = Infinity) {
     let st = stMap.get(x.i);
     if (!st) {
       st = {
-        n: 0, w: 0, h: 0, s: 0, l: null, last: null, firstTs: x.t, lastHard: false, lastImp: null,
+        n: 0, w: 0, h: 0, s: 0, l: null, last: null, firstTs: null, lastHard: false, lastImp: null,
+        seeded: false, seedTs: null,
         lastOkLogDay: null, lastFailLogDay: null, lastHardLogDay: null,
         lastFailEntry: null, lastOkEntry: null, lastHardEntry: null, failEntries: [],
       };
       stMap.set(x.i, st);
     }
-    if (x.t < st.firstTs) st.firstTs = x.t;
     if (x.p === "A" || x.p === "B" || x.p === "C") st.lastImp = x.p;
+    if (x.r === 3) {
+      // 既習シード（評価前予約）：すでに実評価済みの状態は巻き戻さない
+      if (!st.n) {
+        st.seeded = true;
+        if (st.seedTs == null || x.t < st.seedTs) st.seedTs = x.t;
+      }
+      continue;
+    }
+    if (st.firstTs == null || x.t < st.firstTs) st.firstTs = x.t;
     const logDay = dayStart(x.t);
     if (x.r === 0) {
       st.n++;
@@ -397,7 +450,7 @@ function buildCsStats(until = Infinity) {
         st.lastHard = true;
         st.lastHardLogDay = logDay;
       }
-    } else {
+    } else if (x.r === 1) {
       const imp = getItemImp(x.i, st);
       const prevIv = st.n > 0 ? csTargetInterval(st, imp, x.t) : 0;
       const D = st.last == null ? 0 : Math.max(0, daysBetween(x.t, st.last));
@@ -433,6 +486,7 @@ function rebuildCsStats(now = Date.now()) {
   csTodayFailEntry = new Map();
   csTodayHardEntry = new Map();
   for (const x of events) {
+    if (x.r === 3) continue;
     if (dayStart(x.t) !== d) continue;
     csDoneToday.add(x.i);
     if (x.r === 0) csTodayFailEntry.set(x.i, x);
@@ -458,6 +512,14 @@ function csPriority(st, key = "", now = Date.now()) {
   const imp = getItemImp(key, st);
   const impMult = imp === "A" ? 1.25 : (imp === "C" ? 0.7 : 1.0);
   return rCapped * phaseBoost * weakMult * impMult;
+}
+function csSeedPriority(st, key = "", now = Date.now()) {
+  if (!st || !st.seeded || st.seedTs == null) return 0;
+  const imp = getItemImp(key, st);
+  const impMult = imp === "A" ? 1.25 : (imp === "C" ? 0.7 : 1.0);
+  const dSeed = Math.max(0, daysBetween(now, st.seedTs));
+  if (dSeed <= 0) return CS_SEED_SCORE_TODAY * impMult;
+  return Math.min(CS_SEED_SCORE_MAX, 0.85 + 0.15 * dSeed) * impMult;
 }
 function csRemainDays(st, key = "", now = Date.now()) {
   if (!st || !st.n || st.last == null) return 0;
@@ -515,11 +577,11 @@ function getCsQuotaState(root, now = Date.now()) {
   const scoreMap = new Map();
   for (const [key, st] of base.entries()) {
     if (!key.startsWith(prefix)) continue;
-    const sc = csPriority(st, key, now);
+    const sc = st.n > 0 ? csPriority(st, key, now) : (st.seeded ? csSeedPriority(st, key, now) : 0);
     if (sc <= 0) continue;
     scoreMap.set(key, sc);
     const item = { key, sc, bucket: Math.floor(sc * 4), hash: dayHash(d, key) };
-    if ((st.s || 0) >= 4) sleepCand.push(item);
+    if (st.n > 0 && (st.s || 0) >= 4) sleepCand.push(item);
     else activeCand.push(item);
   }
   const cmp = (a, b) => b.bucket - a.bucket || a.hash - b.hash || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
@@ -535,14 +597,32 @@ function getCsQuotaState(root, now = Date.now()) {
   const quotaList = slpGuar.map((x) => x.key);
   while (quotaList.length < cap && actIdx < activeCand.length) quotaList.push(activeCand[actIdx++].key);
   while (quotaList.length < cap && slpIdx < slpRest.length) quotaList.push(slpRest[slpIdx++].key);
-  const cappedList = quotaList.slice(0, cap);
+  const cappedBase = quotaList.slice(0, cap);
+
+  // 当日ワンタップ追加したシード論点：既存枠を押し退けず当日枠へ確実編入（当日評価済もスロット残留してcap崩壊を防止）
+  const cappedBaseSet = new Set(cappedBase);
+  const todaySeedKeys = [];
+  for (const [key, st] of csStats.entries()) {
+    if (!key.startsWith(prefix) || !st.seeded || st.seedTs == null) continue;
+    if (dayStart(st.seedTs) !== d) continue;
+    const baseSt = base.get(key);
+    if (baseSt && baseSt.n > 0) continue;
+    if (cappedBaseSet.has(key)) continue;
+    todaySeedKeys.push(key);
+    scoreMap.set(key, csSeedPriority(st, key, now));
+  }
+  todaySeedKeys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const cappedList = cappedBase.concat(todaySeedKeys);
 
   const quotaSet = new Set(cappedList);
   const remainingSet = new Set();
   const remainingByChap = new Map();
+  let pendingSeedCount = 0;
   for (const key of cappedList) {
     if (csDoneToday.has(key)) continue;
     remainingSet.add(key);
+    const curSt = csStats.get(key);
+    if (curSt && curSt.seeded && !curSt.n) pendingSeedCount++;
     const stem = stemOfKey(key);
     let info = remainingByChap.get(stem);
     const sc = scoreMap.get(key) || 0;
@@ -554,13 +634,18 @@ function getCsQuotaState(root, now = Date.now()) {
   const sortedChaps = [...remainingByChap.values()].sort((a, b) => b.maxScore - a.maxScore || (a.stem < b.stem ? -1 : a.stem > b.stem ? 1 : 0));
 
   let learnedCount = 0;
+  let totalUnratedSeedCount = 0;
   const learnedByChap = new Map();
   let doneTodayCount = 0;
   for (const [key, st] of csStats.entries()) {
-    if (!key.startsWith(prefix) || !st.n) continue;
-    learnedCount++;
-    const stem = stemOfKey(key);
-    learnedByChap.set(stem, (learnedByChap.get(stem) || 0) + 1);
+    if (!key.startsWith(prefix)) continue;
+    if (st.n > 0) {
+      learnedCount++;
+      const stem = stemOfKey(key);
+      learnedByChap.set(stem, (learnedByChap.get(stem) || 0) + 1);
+    } else if (st.seeded) {
+      totalUnratedSeedCount++;
+    }
   }
   for (const key of csDoneToday) {
     if (key.startsWith(prefix)) doneTodayCount++;
@@ -568,9 +653,10 @@ function getCsQuotaState(root, now = Date.now()) {
 
   const state = {
     d, cap, allDueCount, allDueOrdered, scoreMap,
-    overflowCount: Math.max(0, allDueCount - cappedList.length),
+    overflowCount: Math.max(0, allDueCount - cappedBase.length),
     quotaList: cappedList, quotaSet, remainingSet, remainingByChap, sortedChaps,
     learnedCount, learnedByChap, doneTodayCount,
+    pendingSeedCount, totalUnratedSeedCount,
   };
   csQuotaCache[root] = state;
   return state;
@@ -1039,6 +1125,7 @@ async function show() {
 
   // 日付またぎ検知でキャッシュ更新
   if (dayStart(Date.now()) !== csLastDay) rebuildCsStats();
+  if (routeKeyOf(route) !== routeKeyOf(curRoute) || isCsReview) dismissUndoToast();
 
   msg("");
   await ensureStyle(route.root);
@@ -1323,6 +1410,175 @@ function orderedStemsForRoot(root) {
   for (const s of baseOrder) if (!used.has(s)) out.push(s);
   return out;
 }
+function readQuizStudiedStems() {
+  const chNums = new Set();
+  try {
+    const raw = JSON.parse(localStorage.getItem("tt.logs") || "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const arr of Object.values(raw)) {
+        if (!Array.isArray(arr)) continue;
+        for (const x of arr) {
+          if (!x || x.m !== undefined || typeof x.i !== "string") continue;
+          const m = /^(\d+)-/.exec(x.i);
+          if (m) chNums.add(Number(m[1]));
+        }
+      }
+    }
+  } catch {}
+  return [...chNums].sort((a, b) => a - b).map((n) => `c${String(n).padStart(2, "0")}`);
+}
+function isChapExplicitlyLocked(root, stem) {
+  const a = csActs.get(`${root}/${stem}`);
+  return !!(a && a.lockTs > a.unlockTs);
+}
+function getStudiedChapOrder(root, now = Date.now()) {
+  if (root !== "consama") return [];
+  const meta = csIndexMeta[root] || {};
+  const abMap = meta.ab || {};
+  const validSet = Array.isArray(meta.order) && meta.order.length ? new Set(meta.order) : null;
+  const out = [];
+  const seen = new Set();
+  const add = (stem) => {
+    if (!stem || seen.has(stem) || stem === "c00" || stem === "c20") return;
+    if (validSet && !validSet.has(stem)) return;
+    if ((Number(abMap[stem]) || 0) <= 0) return;
+    if (isChapExplicitlyLocked(root, stem)) return;
+    seen.add(stem);
+    out.push(stem);
+  };
+  for (const s of CS_ZAIRI_INITIAL_QUEUE) add(s);
+  for (const s of readQuizStudiedStems()) add(s);
+  for (const s of (Array.isArray(meta.order) ? meta.order : [])) {
+    if (getChapUnlockState(root, s, now).unlocked) add(s);
+  }
+  return out;
+}
+function isItemTouched(key) {
+  const st = csStats.get(key);
+  return !!(st && (st.n > 0 || st.seeded));
+}
+function findFirstUnseededSectionInCache(root, stem) {
+  const secs = csSecMeta[`${root}/${stem}`];
+  if (!Array.isArray(secs)) return null;
+  for (const sec of secs) {
+    const valid = (sec.items || []).filter((it) => !isCItem(root, stem, it.id));
+    if (!valid.length) continue;
+    const unseeded = valid.filter((it) => !isItemTouched(`${root}/${stem}#${it.id}`));
+    if (unseeded.length) {
+      return {
+        stem,
+        secId: sec.id,
+        secTitle: sec.title || sec.id,
+        items: unseeded,
+        partial: unseeded.length < valid.length,
+      };
+    }
+  }
+  return { exhausted: true };
+}
+function pickNextSeedTarget(root, flow, now = Date.now()) {
+  if (root !== "consama") return null;
+  const studied = getStudiedChapOrder(root, now);
+  const abMap = (csIndexMeta[root] && csIndexMeta[root].ab) || {};
+  const inProgress = [];
+  const untouched = [];
+  for (const stem of studied) {
+    const abTotal = Number(abMap[stem]) || 0;
+    const touched = flow.abTouchedByChap.get(stem) || 0;
+    if (touched >= abTotal) continue;
+    if (touched > 0) inProgress.push(stem);
+    else untouched.push(stem);
+  }
+  const ordered = inProgress.concat(untouched);
+  for (const stem of ordered) {
+    const res = findFirstUnseededSectionInCache(root, stem);
+    if (res && res.exhausted) continue;
+    if (res) return { ready: true, ...res };
+    return { ready: false, stem };
+  }
+  return null;
+}
+async function prefetchSeedChap(root, stem) {
+  if (!stem || csSeedFailedStems.has(stem)) return;
+  const gen = ++csSeedFetchGen;
+  try {
+    const html = await getText(root, `${stem}.html`);
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    extractDocSections(root, stem, doc);
+    if (gen !== csSeedFetchGen) return;
+    if (curRoute && curRoute.root === root && curRoute.relPath === "index.html") {
+      renderConsamaIndex($("#kmain"), curRoute);
+    }
+  } catch {
+    csSeedFailedStems.add(stem);
+  }
+}
+function shortChapLabel(fullLabel, stem) {
+  if (!fullLabel) return stem;
+  const m = /^(第[０-９0-9]+章)\s*(.*)$/.exec(fullLabel.trim());
+  if (!m) return fullLabel.length > 14 ? fullLabel.slice(0, 14) + "…" : fullLabel;
+  const rest = m[2].trim();
+  return rest.length > 10 ? `${m[1]} ${rest.slice(0, 10)}…` : `${m[1]} ${rest}`;
+}
+async function handleSeedNextSection(box, route, labels) {
+  if (csSeedBusy) return;
+  const root = route.root;
+  const now = Date.now();
+  csSeedBusy = true;
+  const btn = box.querySelector("button.cs-rp-seed");
+  if (btn) btn.disabled = true;
+  try {
+    let flow = getCsFlowState(root, now);
+    let target = pickNextSeedTarget(root, flow, now);
+    if (!target) {
+      toast("追加できる既習の未登録節はありません");
+      renderConsamaIndex(box, route);
+      return;
+    }
+    let guard = 0;
+    while (target && !target.ready && guard < 5) {
+      guard++;
+      try {
+        const html = await getText(root, `${target.stem}.html`);
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        extractDocSections(root, target.stem, doc);
+        csSeedFailedStems.delete(target.stem);
+      } catch {
+        toast("オフライン未取得のため追加できません（オンライン時にお試しください）", 2600);
+        return;
+      }
+      flow = getCsFlowState(root, Date.now());
+      target = pickNextSeedTarget(root, flow, Date.now());
+    }
+    if (!target || !target.ready || !target.items.length) {
+      toast("追加できる既習の未登録節はありません");
+      renderConsamaIndex(box, route);
+      return;
+    }
+    const entries = target.items.map((it) => ({
+      i: `${root}/${target.stem}#${it.id}`,
+      t: nextCsTs(),
+      r: 3,
+      p: it.imp || "B",
+    }));
+    const batch = appendCsEntries(entries, 5500);
+    csQuotaCache = {};
+    renderConsamaIndex(box, route);
+    const chTxt = shortChapLabel(labels.get(target.stem) || target.stem, target.stem);
+    showUndoToast(`${chTxt} ${target.secTitle}（${batch.length}論点）を復習候補に追加`, () => {
+      undoCsEntries(batch, 1500);
+      csQuotaCache = {};
+      if (curRoute && curRoute.root === root && curRoute.relPath === "index.html") {
+        renderConsamaIndex($("#kmain"), curRoute);
+      }
+      toast("追加を取り消しました", 1500);
+    }, 5000);
+  } finally {
+    csSeedBusy = false;
+    const b2 = $("#kmain") && $("#kmain").querySelector("button.cs-rp-seed");
+    if (b2) b2.disabled = false;
+  }
+}
 function getCsFlowState(root, now = Date.now()) {
   const d = dayStart(now);
   const quota = getCsQuotaState(root, now);
@@ -1330,25 +1586,30 @@ function getCsFlowState(root, now = Date.now()) {
   const abMap = meta.ab || {};
   const prefix = root + "/";
 
-  // 苦手未定着（s===0 || lastHard）の期限到来数を算出
+  // 苦手未定着（s===0 || lastHard）の期限到来数を算出（未実評価シードは含めない）
   let weakDueCount = 0;
   for (const key of quota.allDueOrdered) {
     const st = csStats.get(key);
-    if (st && (st.s === 0 || st.lastHard)) weakDueCount++;
+    if (st && st.n > 0 && (st.s === 0 || st.lastHard)) weakDueCount++;
   }
   const brakeTriggered = weakDueCount > CS_BRAKE_WEAK_DUE || quota.overflowCount >= CS_BRAKE_OVERFLOW;
   const brakeBypassed = csBrakeBypassDay[root] === d;
   const brakeActive = brakeTriggered && !brakeBypassed;
   const newGoal = brakeActive ? CS_NEW_GOAL_SLOW : CS_NEW_GOAL_BASE;
 
-  // 非C論点の章別集計（登録済数・s>=2数）と今日の新規登録数（firstTs ベース・C除外）
+  // 非C論点の章別集計：abLearned（実評価済 n>0）、abTouched（n>0 またはシード済）、abS2（s>=2）
   const abLearnedByChap = new Map();
+  const abTouchedByChap = new Map();
   const abS2ByChap = new Map();
   let newTodayCount = 0;
   for (const [key, st] of csStats.entries()) {
-    if (!key.startsWith(prefix) || !st.n) continue;
+    if (!key.startsWith(prefix)) continue;
     if (isCKey(key, st)) continue;
     const stem = stemOfKey(key);
+    if (st.n > 0 || st.seeded) {
+      abTouchedByChap.set(stem, (abTouchedByChap.get(stem) || 0) + 1);
+    }
+    if (!st.n) continue;
     abLearnedByChap.set(stem, (abLearnedByChap.get(stem) || 0) + 1);
     if ((st.s || 0) >= 2) abS2ByChap.set(stem, (abS2ByChap.get(stem) || 0) + 1);
     if (st.firstTs && dayStart(st.firstTs) === d) newTodayCount++;
@@ -1364,17 +1625,17 @@ function getCsFlowState(root, now = Date.now()) {
     const abTotal = Number(abMap[stem]) || 0;
     if (abTotal <= 0) continue;
     hasValidChap = true;
-    const abLearned = abLearnedByChap.get(stem) || 0;
-    if (abLearned < abTotal) allChaptersRegistered = false;
+    const abTouched = abTouchedByChap.get(stem) || 0;
+    if (abTouched < abTotal) allChaptersRegistered = false;
     const u = getChapUnlockState(root, stem, now);
     if (u.pendingTomorrow) pendingUnlockCount++;
-    if (!nextNew && u.ready && abLearned < abTotal) {
-      nextNew = { stem, abTotal, abLearned, abRem: abTotal - abLearned };
+    if (!nextNew && u.ready && abTouched < abTotal) {
+      nextNew = { stem, abTotal, abLearned: abTouched, abRem: abTotal - abTouched };
     }
   }
   allChaptersRegistered = hasValidChap && allChaptersRegistered;
 
-  // 短答アプリ検算（財理のみ）：進行中章を最優先、次に発火条件（全A・B登録済＆s>=2 80%以上）達成章
+  // 短答アプリ検算（財理のみ）：進行中章を最優先、次に発火条件（全A・B実評価済＆s>=2 80%以上）達成章
   const checkQueue = [];
   if (root === "consama") {
     for (const stem of order) {
@@ -1402,7 +1663,7 @@ function getCsFlowState(root, now = Date.now()) {
   const nextCheck = checkQueue.length ? checkQueue[0] : null;
   return {
     quota, weakDueCount, brakeTriggered, brakeActive, newGoal, newTodayCount,
-    abLearnedByChap, abS2ByChap, nextNew, allChaptersRegistered, pendingUnlockCount,
+    abLearnedByChap, abTouchedByChap, abS2ByChap, nextNew, allChaptersRegistered, pendingUnlockCount,
     checkQueue, nextCheck, checkDailyLimit,
   };
 }
@@ -1411,9 +1672,9 @@ function findFirstUnseenABItemId(box, route) {
   const items = box.querySelectorAll(".cs-item[id]");
   for (const it of items) {
     const mk = missKeyOf(route, it.id);
-    if (isCKey(mk, csStats.get(mk))) continue;
+    if (isCKey(mk, csStats.get(mk)) || isEmptyMemoItem(it)) continue;
     const st = csStats.get(mk);
-    if (!st || !st.n) return it.id;
+    if (!st || (!st.n && !st.seeded)) return it.id;
   }
   return "";
 }
@@ -1511,7 +1772,8 @@ function renderConsamaIndex(box, route) {
   if (step1Pending) {
     const sum = document.createElement("p");
     sum.className = "cs-rp-sum";
-    sum.textContent = `① 復習：残り ${quota.remainingSet.size} / ${quota.quotaList.length} 論点` + (quota.overflowCount > 0 ? `（ほか期限到来 +${quota.overflowCount}）` : "");
+    const seedTxt = quota.pendingSeedCount > 0 ? `（うち初回 ${quota.pendingSeedCount}）` : "";
+    sum.textContent = `① 復習：残り ${quota.remainingSet.size} / ${quota.quotaList.length} 論点${seedTxt}` + (quota.overflowCount > 0 ? `（ほか期限到来 +${quota.overflowCount}）` : "");
     s1.appendChild(sum);
 
     const startBtn = document.createElement("button");
@@ -1573,6 +1835,41 @@ function renderConsamaIndex(box, route) {
     }
     s1.appendChild(doneRow);
   }
+
+  // --- 既習範囲ワンタップ1節追加（財理コンサマのみ・常時操作可） ---
+  if (root === "consama") {
+    const seedTarget = pickNextSeedTarget(root, flow, now);
+    const seedWrap = document.createElement("div");
+    seedWrap.className = "cs-seed-wrap";
+    if (seedTarget) {
+      const seedBtn = document.createElement("button");
+      seedBtn.type = "button";
+      seedBtn.className = "cs-rp-seed";
+      seedBtn.disabled = csSeedBusy;
+      const chShort = shortChapLabel(labels.get(seedTarget.stem) || seedTarget.stem, seedTarget.stem);
+      if (seedTarget.ready) {
+        const cntLabel = `${seedTarget.partial ? "残" : ""}${seedTarget.items.length}論点`;
+        seedBtn.textContent = `＋ 既習から1節を復習候補に追加（次：${chShort} ${seedTarget.secTitle}・${cntLabel}）`;
+      } else {
+        seedBtn.textContent = `＋ 既習から1節を復習候補に追加（次：${chShort}・取得して追加）`;
+        if (!csSeedFailedStems.has(seedTarget.stem)) prefetchSeedChap(root, seedTarget.stem);
+      }
+      seedBtn.onclick = () => handleSeedNextSection(box, route, labels);
+      seedWrap.appendChild(seedBtn);
+      if (quota.remainingSet.size >= quota.cap || quota.totalUnratedSeedCount >= 15) {
+        const hint = document.createElement("p");
+        hint.className = "cs-seed-hint";
+        hint.textContent = `※現在 復習残り ${quota.remainingSet.size} 論点` + (quota.totalUnratedSeedCount > 0 ? `（初回待機 ${quota.totalUnratedSeedCount} 論点）` : "");
+        seedWrap.appendChild(hint);
+      }
+    } else {
+      const doneSeed = document.createElement("p");
+      doneSeed.className = "cs-seed-hint";
+      doneSeed.textContent = "✓ 既習範囲の全節を復習候補へ追加済み";
+      seedWrap.appendChild(doneSeed);
+    }
+    s1.appendChild(seedWrap);
+  }
   panel.appendChild(s1);
 
   // --- Step 2：今日の新規投入 ---
@@ -1633,7 +1930,9 @@ function renderConsamaIndex(box, route) {
   } else {
     const emptyP = document.createElement("p");
     emptyP.className = "cs-step-lock";
-    if (flow.allChaptersRegistered) {
+    if (quota.totalUnratedSeedCount > 0) {
+      emptyP.textContent = `✓ ② 新規待ちなし（復習キューに初回待機 ${quota.totalUnratedSeedCount} 論点あり）`;
+    } else if (flow.allChaptersRegistered) {
       emptyP.textContent = "✓ ② 全章のA・B論点が登録済みです";
     } else if (flow.pendingUnlockCount > 0) {
       emptyP.textContent = `✓ ② 本日の新規章なし（本日解放した ${flow.pendingUnlockCount} 章は明日から自動で出題されます）`;
@@ -1767,6 +2066,8 @@ function renderConsamaIndex(box, route) {
     const dueInfo = quota.remainingByChap.get(stem);
     const dueCnt = dueInfo ? dueInfo.count : 0;
     const abLearned = flow.abLearnedByChap.get(stem) || 0;
+    const abTouched = flow.abTouchedByChap.get(stem) || 0;
+    const abSeedWait = Math.max(0, abTouched - abLearned);
     const abTotal = Number(li.dataset.ab) || 0;
     const ca = root === "consama" ? getChapCheckAct(root, stem) : { done: false };
     const u = getChapUnlockState(root, stem, now);
@@ -1777,6 +2078,12 @@ function renderConsamaIndex(box, route) {
       const b = document.createElement("span");
       b.className = "cs-idx-due";
       b.textContent = `今日 ${dueCnt}`;
+      wrap.appendChild(b);
+    }
+    if (abSeedWait > 0 && dueCnt === 0) {
+      const b = document.createElement("span");
+      b.className = "cs-idx-seed";
+      b.textContent = `初回待 ${abSeedWait}`;
       wrap.appendChild(b);
     }
     if (abLearned > 0) {
@@ -1970,6 +2277,7 @@ async function startConsamaReview(route) {
       s: st ? (st.s || 0) : 0,
       w: st ? (st.w || 0) : 0,
       h: st ? (st.h || 0) : 0,
+      isSeededFirst: !!(st && st.seeded && !st.n),
       clone,
       isRecheck: !!isRecheck,
       requeuedOnce: !!isRecheck,
@@ -2094,8 +2402,8 @@ function renderReviewCard(box, route) {
   ic.className = `cs-rev-chip cs-chip-imp-${item.imp}`;
   ic.textContent = `〔${item.imp}〕`;
   const pc = document.createElement("span");
-  pc.className = "cs-rev-chip";
-  pc.textContent = item.s >= 2 ? `定着 s=${item.s}` : `習得 s=${item.s}`;
+  pc.className = item.isSeededFirst ? "cs-rev-chip cs-chip-seed" : "cs-rev-chip";
+  pc.textContent = item.isSeededFirst ? "初回" : (item.s >= 2 ? `定着 s=${item.s}` : `習得 s=${item.s}`);
   chips.append(ic, pc);
   if (item.w > 0) {
     const wc = document.createElement("span");
@@ -2347,7 +2655,7 @@ function runBulkOk(keys) {
 
 function renderConsamaChapter(box, route) {
   const stem = route.relPath.replace(/\.html$/, "");
-  extractDocImps(route.root, stem, box);
+  extractDocSections(route.root, stem, box);
 
   // 1. 節見出し（h2）へ 🔗 コピーボタン（ノートボタンは injectConsamaNoteLinks で差し込む）
   box.querySelectorAll("section.cs-sec[id] > h2").forEach((h2) => {
@@ -2468,6 +2776,7 @@ function renderConsamaChapter(box, route) {
         ev.preventDefault();
         const now = Date.now();
         const keys = [...sec.querySelectorAll(".cs-item[id]:not(.cs-hidden)")]
+          .filter((it) => !isEmptyMemoItem(it))
           .map((it) => missKeyOf(route, it.id))
           .filter((mk) => isEligibleForBulkOk(mk, now));
         runBulkOk(keys);
@@ -2485,6 +2794,7 @@ function renderConsamaChapter(box, route) {
       ev.preventDefault();
       const now = Date.now();
       const keys = [...box.querySelectorAll(".cs-item[id]:not(.cs-hidden)")]
+        .filter((it) => !isEmptyMemoItem(it))
         .map((it) => missKeyOf(route, it.id))
         .filter((mk) => isEligibleForBulkOk(mk, now));
       runBulkOk(keys);
@@ -2629,14 +2939,18 @@ function applyCsState() {
         sb.dataset.srs = "ok";
         sb.textContent = "✓";
         sb.title = "本日 ○ 記録済み（タップで取消）";
+      } else if (inDue || (st && st.n > 0 && csReachRatio(st, mk, now) >= 1)) {
+        sb.dataset.srs = "due";
+        sb.textContent = "今日";
+        sb.title = (st && st.seeded && !st.n) ? "復習候補（タップで初回 ○ を記録）" : "期限到来（タップで ○ を記録）";
+      } else if (st && st.seeded && !st.n) {
+        sb.dataset.srs = "due";
+        sb.textContent = "候補";
+        sb.title = "復習候補（待機中・タップで初回 ○ を記録）";
       } else if (!st || !st.n) {
         sb.dataset.srs = "new";
         sb.textContent = "未";
         sb.title = "タップで ○（初回学習）を記録";
-      } else if (inDue || csReachRatio(st, mk, now) >= 1) {
-        sb.dataset.srs = "due";
-        sb.textContent = "今日";
-        sb.title = "期限到来（タップで ○ を記録）";
       } else {
         sb.dataset.srs = "wait";
         sb.textContent = `あと${csRemainDays(st, mk, now)}日`;
@@ -2679,6 +2993,7 @@ function applyCsState() {
     const visItems = [...scope.querySelectorAll(".cs-item[id]:not(.cs-hidden)")];
     let elig = 0, failToday = 0, skippedC = 0;
     visItems.forEach((it) => {
+      if (isEmptyMemoItem(it)) return;
       const mk = missKeyOf(curRoute, it.id);
       const imp = getItemImp(mk, csStats.get(mk));
       if (imp === "C" && !csDoneToday.has(mk)) { skippedC++; return; }
@@ -2767,10 +3082,11 @@ function applyCsState() {
     const flow = getCsFlowState(curRoute.root, now);
     let unseenAB = 0;
     items.forEach((it) => {
+      if (isEmptyMemoItem(it)) return;
       const mk = missKeyOf(curRoute, it.id);
       if (isCKey(mk, csStats.get(mk))) return;
       const st = csStats.get(mk);
-      if (!st || !st.n) unseenAB++;
+      if (!st || (!st.n && !st.seeded)) unseenAB++;
     });
     const u = getChapUnlockState(curRoute.root, stem, now);
     const showNewBar = csFilter !== "due" && stem !== "c00" && (unseenAB > 0 || flow.newTodayCount > 0);

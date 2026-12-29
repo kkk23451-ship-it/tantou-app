@@ -293,6 +293,7 @@ body.is-consama #kmain .cs-rp-chap-cnt { flex: none; padding: 1px 7px; border-ra
 
 body.is-consama #kmain .cs-idx-badges { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 body.is-consama #kmain .cs-idx-due { padding: 1px 6px; border-radius: 999px; background: var(--cs-due-bg); border: 1px solid var(--cs-due-border); color: var(--cs-due-ink); font-size: 11px; font-weight: 700; white-space: nowrap; }
+body.is-consama #kmain .cs-idx-seed { padding: 1px 6px; border-radius: 999px; background: var(--cs-hard-bg); border: 1px solid var(--cs-hard-border); color: var(--cs-hard-ink); font-size: 10px; font-weight: 700; white-space: nowrap; }
 body.is-consama #kmain .cs-idx-learned { padding: 1px 5px; border-radius: 999px; border: 1px solid var(--kline); color: var(--kmuted); font-size: 10px; white-space: nowrap; }
 
 body.is-consama #kmain button.srs-btn { display: inline-flex; align-items: center; justify-content: center; height: 28px; padding: 0 7px; border-radius: 999px; border: 1px solid var(--kline); background: var(--bg); color: var(--kmuted); font: inherit; font-size: 11px; font-weight: 700; line-height: 1; white-space: nowrap; cursor: pointer; -webkit-tap-highlight-color: transparent; }
@@ -324,6 +325,7 @@ body.is-consama #kmain .cs-chip-imp-A { border-color: var(--cs-due-border); back
 body.is-consama #kmain .cs-chip-imp-C { opacity: .7; }
 body.is-consama #kmain .cs-chip-miss { border-color: var(--cs-miss1-border); background: var(--cs-miss1-bg); color: var(--cs-miss1-ink); }
 body.is-consama #kmain .cs-chip-recheck { border-color: var(--cs-hard-border); background: var(--cs-hard-bg); color: var(--cs-hard-ink); }
+body.is-consama #kmain .cs-chip-seed { border-color: var(--cs-ok-border); background: var(--cs-ok-bg); color: var(--cs-ok-ink); }
 
 body.is-consama #kmain .cs-rev-ctx { margin: 0 0 10px; padding: 7px 10px; border: 1px solid var(--kline); border-radius: 8px; background: var(--shade); font-size: 12px; }
 body.is-consama #kmain .cs-rev-ctx-hide { display: block; width: 100%; background: none; border: 0; padding: 2px 0; color: var(--kmuted); font: inherit; font-weight: 600; text-align: center; cursor: pointer; -webkit-tap-highlight-color: transparent; }
@@ -377,6 +379,10 @@ body.is-consama #kmain button.cs-step-subbtn { padding: 3px 8px; border: 1px sol
 body.is-consama #kmain .cs-rp-new { background: var(--cs-ok-border); }
 body.is-consama #kmain .cs-rp-check { background: var(--kacc); }
 body.is-consama #kmain .cs-rp-ok { background: var(--cs-ok-border); }
+body.is-consama #kmain .cs-seed-wrap { margin-top: 8px; }
+body.is-consama #kmain button.cs-rp-seed { display: block; width: 100%; padding: 8px 10px; border: 1px solid var(--kacc); border-radius: 8px; background: var(--bg); color: var(--kacc); font: 700 12.5px/1.35 -apple-system, "Hiragino Sans", sans-serif; cursor: pointer; text-align: left; -webkit-tap-highlight-color: transparent; }
+body.is-consama #kmain button.cs-rp-seed:disabled { opacity: .55; cursor: default; }
+body.is-consama #kmain .cs-seed-hint { margin: 4px 0 0; font-size: 11px; color: var(--kmuted); line-height: 1.4; }
 body.is-consama #kmain .cs-rp-details { margin-top: 8px; font-size: 12px; }
 body.is-consama #kmain .cs-rp-details summary { cursor: pointer; color: var(--kmuted); user-select: none; }
 body.is-consama #kmain .cs-rp-alldone { margin: 8px 0 0; padding: 7px 10px; border-radius: 8px; background: var(--cs-ok-bg); border: 1px solid var(--cs-ok-border); color: var(--cs-ok-ink); font-size: 13px; font-weight: 700; text-align: center; }
